@@ -1,0 +1,234 @@
+package jp.golfswing.swingtrace;
+
+import android.graphics.Bitmap;
+import android.graphics.ImageFormat;
+import android.graphics.Rect;
+import android.media.Image;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.os.SystemClock;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+
+final class SequentialFrames implements Clip.FrameReader {
+    private static final long CODEC_TIMEOUT_NS = 3_000_000_000L;
+    private final MediaExtractor extractor;
+    private final MediaCodec codec;
+    private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+    private final int width, height, rotation;
+    private MediaFormat outputFormat;
+    private boolean inputEnded, outputEnded;
+    private int[] previous, current;
+    private long previousUs = Long.MIN_VALUE, currentUs = Long.MIN_VALUE;
+    private long lastRequestUs = Long.MIN_VALUE;
+    private PixelMap pixelMap;
+
+    SequentialFrames(Clip clip, long startUs, int width, int height) throws IOException {
+        this.width = width;
+        this.height = height;
+        rotation = clip.rotation;
+        if (rotation % 90 != 0) throw new IOException("Unsupported rotation: " + rotation);
+        previous = new int[width * height];
+        current = new int[width * height];
+
+        extractor = new MediaExtractor();
+        MediaCodec decoder = null;
+        boolean ready = false;
+        try {
+            extractor.setDataSource(clip.context, clip.uri, null);
+            int track = firstVideoTrack(extractor);
+            MediaFormat format = extractor.getTrackFormat(track);
+            rejectHdr(format);
+            // ByteBuffer output stays in the source orientation. Apply rotation in the RGB conversion.
+            format.setInteger(MediaFormat.KEY_ROTATION, 0);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+            extractor.selectTrack(track);
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+            decoder = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
+            decoder.configure(format, null, null, 0);
+            decoder.start();
+            outputFormat = format;
+            ready = true;
+        } finally {
+            if (!ready) {
+                try {
+                    if (decoder != null) decoder.release();
+                } finally {
+                    extractor.release();
+                }
+            }
+        }
+        codec = decoder;
+    }
+
+    private static int firstVideoTrack(MediaExtractor extractor) throws IOException {
+        for (int i = 0; i < extractor.getTrackCount(); i++) {
+            String mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("video/")) return i;
+        }
+        throw new IOException("Missing video track");
+    }
+
+    private static void rejectHdr(MediaFormat format) throws IOException {
+        int transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, 0);
+        if (transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084) {
+            throw new IOException("HDR video is handled by the compatibility reader");
+        }
+    }
+
+    @Override public Clip.Sample frame(long targetUs) throws IOException, InterruptedException {
+        if (targetUs < lastRequestUs) throw new IllegalArgumentException("Video timestamps must increase");
+        lastRequestUs = targetUs;
+        while (currentUs < targetUs && decodeNext()) {
+            // Decode as far as the first frame at or after the requested time.
+        }
+        if (currentUs == Long.MIN_VALUE) throw new IOException("No decoded video frames");
+        boolean usePrevious = preferPrevious(previousUs, currentUs, targetUs);
+        Bitmap bitmap = Bitmap.createBitmap(usePrevious ? previous : current, width, height, Bitmap.Config.ARGB_8888);
+        return new Clip.Sample(bitmap, Math.max(0, usePrevious ? previousUs : currentUs));
+    }
+
+    static boolean preferPrevious(long previousUs, long currentUs, long targetUs) {
+        return previousUs != Long.MIN_VALUE && targetUs - previousUs <= currentUs - targetUs;
+    }
+
+    private boolean decodeNext() throws IOException, InterruptedException {
+        long lastProgress = SystemClock.elapsedRealtimeNanos();
+        while (!outputEnded) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (feedInput()) lastProgress = SystemClock.elapsedRealtimeNanos();
+            int index = codec.dequeueOutputBuffer(info, 5_000);
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                outputFormat = codec.getOutputFormat();
+                rejectHdr(outputFormat);
+                lastProgress = SystemClock.elapsedRealtimeNanos();
+                continue;
+            }
+            if (index >= 0) {
+                lastProgress = SystemClock.elapsedRealtimeNanos();
+                outputEnded = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                try {
+                    if (info.size == 0 || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) continue;
+                    if (info.presentationTimeUs < currentUs) {
+                        throw new IOException("Decoder returned nonmonotonic video timestamps");
+                    }
+                    if (info.presentationTimeUs == currentUs) continue;
+                    try (Image image = codec.getOutputImage(index)) {
+                        if (image == null || image.getFormat() != ImageFormat.YUV_420_888) {
+                            throw new IOException("Decoder did not provide a flexible YUV image");
+                        }
+                        copyPixels(image, previous);
+                    }
+                    int[] spare = current;
+                    current = previous;
+                    previous = spare;
+                    previousUs = currentUs;
+                    currentUs = info.presentationTimeUs;
+                    return true;
+                } finally {
+                    codec.releaseOutputBuffer(index, false);
+                }
+            }
+            if (SystemClock.elapsedRealtimeNanos() - lastProgress > CODEC_TIMEOUT_NS) {
+                throw new IOException("Sequential video decoder timed out");
+            }
+        }
+        return false;
+    }
+
+    private boolean feedInput() throws IOException {
+        if (inputEnded) return false;
+        int index = codec.dequeueInputBuffer(0);
+        if (index < 0) return false;
+        ByteBuffer buffer = codec.getInputBuffer(index);
+        if (buffer == null) throw new IOException("No video input buffer");
+        buffer.clear();
+        int size = extractor.readSampleData(buffer, 0);
+        if (size < 0) {
+            codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+            inputEnded = true;
+            return true;
+        }
+        int flags = extractor.getSampleFlags();
+        if ((flags & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0) throw new IOException("Encrypted video");
+        int codecFlags = (flags & MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0
+                ? MediaCodec.BUFFER_FLAG_PARTIAL_FRAME : 0;
+        codec.queueInputBuffer(index, 0, size, extractor.getSampleTime(), codecFlags);
+        extractor.advance();
+        return true;
+    }
+
+    private void copyPixels(Image image, int[] target) {
+        Rect crop = image.getCropRect();
+        if (pixelMap == null || !pixelMap.crop.equals(crop)) pixelMap = new PixelMap(crop, width, height, rotation);
+        Image.Plane[] planes = image.getPlanes();
+        Plane y = new Plane(planes[0]), u = new Plane(planes[1]), v = new Plane(planes[2]);
+        int standard = outputFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0);
+        boolean full = outputFormat.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) == MediaFormat.COLOR_RANGE_FULL;
+        boolean hd = standard == MediaFormat.COLOR_STANDARD_BT709
+                || (standard == 0 && Math.max(crop.width(), crop.height()) >= 1280);
+        boolean wide = standard == MediaFormat.COLOR_STANDARD_BT2020;
+        int yWeight = full ? 256 : 298;
+        int red = full ? (wide ? 377 : hd ? 403 : 359) : (wide ? 430 : hd ? 459 : 409);
+        int greenU = full ? (wide ? 42 : hd ? 48 : 88) : (wide ? 48 : hd ? 55 : 100);
+        int greenV = full ? (wide ? 146 : hd ? 120 : 183) : (wide ? 167 : hd ? 136 : 208);
+        int blue = full ? (wide ? 482 : hd ? 475 : 454) : (wide ? 548 : hd ? 541 : 516);
+        for (int row = 0, i = 0; row < height; row++) {
+            for (int column = 0; column < width; column++, i++) {
+                int x = pixelMap.swapped ? pixelMap.x[row] : pixelMap.x[column];
+                int sy = pixelMap.swapped ? pixelMap.y[column] : pixelMap.y[row];
+                int luma = Math.max(0, y.get(x, sy) - (full ? 0 : 16)) * yWeight + 128;
+                int cb = u.get(x / 2, sy / 2) - 128, cr = v.get(x / 2, sy / 2) - 128;
+                int r = clamp((luma + red * cr) >> 8);
+                int g = clamp((luma - greenU * cb - greenV * cr) >> 8);
+                int b = clamp((luma + blue * cb) >> 8);
+                target[i] = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    private static int clamp(int value) { return Math.max(0, Math.min(255, value)); }
+
+    private record Plane(ByteBuffer buffer, int start, int row, int pixel) {
+        Plane(Image.Plane plane) {
+            this(plane.getBuffer(), plane.getBuffer().position(), plane.getRowStride(), plane.getPixelStride());
+        }
+
+        int get(int x, int y) {
+            return buffer.get(start + y * row + x * pixel) & 255;
+        }
+    }
+
+    static final class PixelMap {
+        final Rect crop;
+        final boolean swapped;
+        final int[] x, y;
+
+        PixelMap(Rect crop, int width, int height, int rotation) {
+            this.crop = new Rect(crop);
+            swapped = rotation == 90 || rotation == 270;
+            x = axis(crop.left, crop.width(), swapped ? height : width, rotation == 180 || rotation == 270);
+            y = axis(crop.top, crop.height(), swapped ? width : height, rotation == 90 || rotation == 180);
+        }
+
+        private static int[] axis(int start, int source, int target, boolean reversed) {
+            int[] map = new int[target];
+            for (int i = 0; i < target; i++) {
+                int cell = (2 * i + 1) * source / (2 * target);
+                map[i] = start + (reversed ? source - 1 - cell : cell);
+            }
+            return map;
+        }
+    }
+
+    @Override public void close() {
+        try {
+            codec.release();
+        } finally {
+            extractor.release();
+        }
+    }
+}

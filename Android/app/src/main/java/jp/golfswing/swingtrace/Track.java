@@ -1,0 +1,501 @@
+package jp.golfswing.swingtrace;
+
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+final class Track {
+    record Point(float x, float y) {
+        Point plus(Point p) { return new Point(x + p.x, y + p.y); }
+        Point minus(Point p) { return new Point(x - p.x, y - p.y); }
+        Point times(float s) { return new Point(s * x, s * y); }
+        float distance(Point p) { return (float) Math.hypot(x - p.x, y - p.y); }
+        Point clip() { return new Point(Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))); }
+    }
+    enum Kind { HEAD, SHAFT, ESTIMATE, DOWNSWING_ESTIMATE, MISSING, MANUAL, EXCLUDED }
+    record Sample(Point point, Kind kind, boolean review) {}
+    record Shaft(int start, Point first, Point second) {}
+    record Style(int before, int after, int width) {}
+    record Drawing(Sample[] samples, Point[] trace, boolean[] breaks, int split, int end, Shaft shaft, Style style) {
+        int lastTraceFrame() {
+            for (int i = Math.min(end, samples.length - 1); i >= 1; i--) {
+                Point a = samples[i - 1].point, b = samples[i].point;
+                if (!breaks[i] && a != null && b != null && a.distance(b) > .0005f) return i;
+            }
+            return -1;
+        }
+    }
+
+    static Sample[] estimate(List<Detector.Result> detections, Map<Integer, Point> manual,
+                             Set<Integer> excluded, double fps, int width, int height) {
+        int count = detections.size();
+        Sample[] samples = new Sample[count];
+        Sample missing = new Sample(null, Kind.MISSING, true);
+        double diagonal = Math.hypot(width, height);
+        for (int i = 0; i < count; i++) {
+            var d = detections.get(i);
+            if (excluded.contains(i)) samples[i] = new Sample(null, Kind.EXCLUDED, false);
+            else if (manual.containsKey(i)) samples[i] = new Sample(manual.get(i), Kind.MANUAL, false);
+            else if (d.confidence() >= .28f) samples[i] = new Sample(d.heads().get(0).center().clip(), Kind.HEAD, d.confidence() < .5f);
+            else samples[i] = missing;
+        }
+        Sample[] raw = samples.clone();
+        for (int i = 1; i + 1 < count; i++) {
+            Point a = raw[i - 1].point, b = raw[i + 1].point;
+            if (a == null || b == null || raw[i].kind != Kind.HEAD) continue;
+            if (distance(raw[i].point, mix(a, b, .5f), width, height)
+                    > Math.max(.045 * diagonal, 1.15 * distance(a, b, width, height))) samples[i] = missing;
+        }
+        raw = samples.clone();
+        int near = Math.max(2, (int) Math.round(fps * .16));
+        for (int i = 0; i < count; i++) {
+            if (raw[i].kind != Kind.MISSING) continue;
+            int before = seek(raw, i, -1, near), after = seek(raw, i, 1, near);
+            Point left = before >= 0 ? raw[before].point : null;
+            Point right = after >= 0 ? raw[after].point : null;
+            Point reference = left == null ? right : right == null ? left : mix(left, right, (float) (i - before) / (after - before));
+            var d = detections.get(i);
+            Point tip = d.tip();
+            if (tip != null && (tip.x <= .003f || tip.x >= .997f || tip.y <= .003f || tip.y >= .997f)) tip = null;
+            // A shaft box can consistently point to the grip end. When a head
+            // anchor is available, consecutive shaft estimates cannot override it.
+            double tipTolerance = left != null && right != null ? .055 : .15;
+            boolean tipAgrees = close(reference, tip, tipTolerance * diagonal, width, height);
+            if (reference == null) {
+                for (int j = Math.max(0, i - 1); j <= Math.min(count - 1, i + 1) && !tipAgrees; j++) {
+                    if (j != i && raw[j].kind != Kind.EXCLUDED) {
+                        tipAgrees = close(detections.get(j).tip(), tip, .12 * diagonal, width, height);
+                    }
+                }
+            }
+            for (Detector.Hit hit : d.heads()) {
+                Point point = hit.center();
+                if ((tipAgrees && close(tip, point, .08 * diagonal, width, height)
+                        || close(reference, point, .055 * diagonal, width, height))
+                        && (reference == null || close(reference, point, .18 * diagonal, width, height))) {
+                    samples[i] = new Sample(point.clip(), Kind.HEAD, true);
+                    break;
+                }
+            }
+            if (samples[i].point == null && tipAgrees) samples[i] = new Sample(tip.clip(), Kind.SHAFT, true);
+        }
+        // Recover low-confidence detections supported on both sides in time,
+        // even when the nearest high-confidence anchor is far away.
+        // Never overwrite manual corrections or explicitly excluded frames.
+        Sample[] anchors = samples.clone();
+        int window = Math.max(2, (int) Math.round(fps * .12));
+        for (int i = 0; i < count; i++) {
+            if (anchors[i].kind != Kind.MISSING && anchors[i].kind != Kind.SHAFT) continue;
+            Detector.Hit best = null;
+            double bestScore = -1;
+            for (Detector.Hit hit : detections.get(i).heads()) {
+                if (hit.score() < .09f || hit.y() > .58f) continue;
+                int support = 0;
+                boolean before = false, after = false;
+                for (int step : new int[]{-1, 1}) {
+                    for (int k = 1; k <= window; k++) {
+                        int j = i + step * k;
+                        if (j < 0 || j >= count || anchors[j].kind == Kind.EXCLUDED) break;
+                        if (detections.get(j).heads().stream().anyMatch(other -> other.score() >= .09f
+                                && close(hit.center(), other.center(), .045 * diagonal, width, height))) {
+                            support++;
+                            if (step < 0) before = true; else after = true;
+                        }
+                    }
+                }
+                if (!before || !after || support < Math.min(3, 2 * window)) continue;
+                // Shaft evidence helps distinguish a stationary background object.
+                Point tip = detections.get(i).tip();
+                boolean shaft = close(tip, hit.center(), .10 * diagonal, width, height);
+                boolean linked = false;
+                for (int step : new int[]{-1, 1}) {
+                    int j = seek(anchors, i, step, Math.max(window, (int)Math.round(fps * .6)));
+                    if (j >= 0 && close(anchors[j].point, hit.center(), .18 * diagonal, width, height)) linked = true;
+                }
+                if (!shaft && !linked) continue;
+                double score = hit.score() + .015 * support + (shaft ? .15 : 0);
+                if (score > bestScore) { best = hit; bestScore = score; }
+            }
+            if (best != null) samples[i] = new Sample(best.center().clip(), Kind.HEAD, true);
+        }
+        int left = -1, gap = Math.max(1, (int) Math.round(fps * .14));
+        for (int i = 0; i < count; i++) {
+            if (samples[i].kind == Kind.EXCLUDED) { left = -1; continue; }
+            if (samples[i].point == null) continue;
+            if (left >= 0 && i - left <= gap + 1
+                    && distance(samples[left].point, samples[i].point, width, height)
+                        <= diagonal * Math.min(.34, (i - left) * .11)) {
+                bridge(samples, left, i, false);
+            }
+            left = i;
+        }
+        return samples;
+    }
+
+    private static int seek(Sample[] rows, int index, int step, int limit) {
+        for (int n = 1; n <= limit; n++) {
+            int j = index + n * step;
+            if (j < 0 || j >= rows.length || rows[j].kind == Kind.EXCLUDED) break;
+            if (rows[j].point != null) return j;
+        }
+        return -1;
+    }
+
+    record Timing(int split, int end, int impact, Point address, int lowPoint) {}
+
+    static Timing timing(Sample[] rows, double fps) {
+        int end = rows.length - 1;
+        while (end > 0 && rows[end].point == null) end--;
+        int first = -1;
+        for (int i = 0; i <= end; i++) if (rows[i].point != null) { first = i; break; }
+        if (first < 0 || end - first < 4) return new Timing(-1, end, -1, null, -1);
+        float[] values = new float[rows.length];
+        for (int left = first, right; left < end; left = right) {
+            right = left + 1;
+            while (rows[right].point == null) right++;
+            for (int i = left; i < right; i++) values[i] = mix(rows[left].point, rows[right].point,
+                    (float) (i - left) / (right - left)).y;
+        }
+        values[end] = rows[end].point.y;
+        float[] smooth = values.clone();
+        int radius = Math.max(1, (int) Math.round(fps * .035));
+        for (int i = first; i <= end; i++) {
+            int a = Math.max(first, i - radius), b = Math.min(end, i + radius);
+            float sum = 0;
+            for (int j = a; j <= b; j++) sum += values[j];
+            smooth[i] = sum / (b - a + 1);
+        }
+        float[] address = Arrays.copyOfRange(smooth, first, Math.min(end + 1, first + Math.max(3, (int) Math.round(fps * .16))));
+        Arrays.sort(address);
+        int chosenTop = -1, chosenImpact = -1;
+        float bestLift = 0;
+        for (int top = first + 1; top < end; top++) {
+            float lift = address[address.length / 2] - smooth[top];
+            if (lift < .16f || smooth[top] > smooth[top - 1] || smooth[top] >= smooth[top + 1]) continue;
+            if (rows[top].point == null && seek(rows, top, -1, radius * 2) < 0 && seek(rows, top, 1, radius * 2) < 0) continue;
+            int impact = top + 1;
+            while (impact <= end && smooth[impact] < smooth[top] + .78f * lift) impact++;
+            if (impact > end) continue;
+            // Compare peaks within the first swing, not with the later follow-through.
+            if (chosenImpact >= 0 && top >= chosenImpact) break;
+            if (lift > bestLift) { chosenTop = top; chosenImpact = impact; bestLift = lift; }
+        }
+        if (chosenTop >= 0) {
+            int top = chosenTop, impact = chosenImpact;
+            float lift = bestLift;
+            int split = top;
+            int nearImpact = impact;
+            while (nearImpact <= end && smooth[nearImpact] < smooth[top] + .9f * lift) nearImpact++;
+            if (nearImpact <= end) impact = nearImpact;
+            Point addressPoint = stableAddress(rows, first, fps);
+            int lowPoint = addressPoint == null ? -1 : findLowPoint(rows, split, impact, addressPoint, fps);
+            int minimum = lowPoint >= 0 ? lowPoint + 1
+                    : Math.max(split + 1, impact - (int) Math.round(fps * .08));
+            int maximum = impact + (int) Math.round(fps * .45);
+            int gap = Math.max(3, (int) Math.round(fps * .10));
+            for (int i = Math.max(1, minimum); i <= Math.min(maximum, rows.length - gap); i++) {
+                if (!visible(rows, i - 1)) continue;
+                int j = i;
+                while (j < rows.length && !visible(rows, j)) j++;
+                if (j - i >= gap) return new Timing(split, i - 1, impact, addressPoint, lowPoint);
+            }
+            return new Timing(split, end, impact, addressPoint, lowPoint);
+        }
+        return new Timing(-1, end, -1, null, -1);
+    }
+
+    private static Point stableAddress(Sample[] rows, int first, double fps) {
+        Point start = rows[first].point;
+        Point total = new Point(0, 0);
+        int count = 0;
+        int end = Math.min(rows.length, first + Math.max(3, (int) Math.round(fps * .16)));
+        for (int i = first; i < end; i++) {
+            Sample row = rows[i];
+            if (row.kind == Kind.EXCLUDED) break;
+            if (!direct(row)) continue;
+            if (start.distance(row.point) > .045f) return null;
+            total = total.plus(row.point);
+            count++;
+        }
+        return count >= 3 ? total.times(1f / count) : null;
+    }
+
+    static int impactStart(int split, int impact, double fps) {
+        return Math.max(split + 1, impact - (int) Math.ceil(fps * .12));
+    }
+
+    static int impactStop(int impact, double fps, int frameCount) {
+        return Math.min(frameCount - 1, impact + (int) Math.ceil(fps * .16));
+    }
+
+    static boolean nearAddress(Point point, Point address) {
+        return Math.abs(point.x - address.x) <= .17f
+                && point.y >= address.y - .065f && point.y <= address.y + .055f;
+    }
+
+    private static int findLowPoint(Sample[] rows, int split, int impact, Point address, double fps) {
+        int first = impactStart(split, impact, fps);
+        int stop = impactStop(impact, fps, rows.length);
+        int low = -1;
+        for (int i = first; i <= stop; i++) {
+            Sample row = rows[i];
+            if (row.kind == Kind.EXCLUDED) return -1;
+            if (visible(rows, i) && nearAddress(row.point, address)
+                    && (low < 0 || row.point.y > rows[low].point.y)) low = i;
+        }
+        return low;
+    }
+
+    private static boolean visible(Sample[] rows, int i) {
+        if (rows[i].kind == Kind.MANUAL) return true;
+        return rows[i].kind == Kind.HEAD && (!rows[i].review
+                || i > 0 && direct(rows[i - 1]) || i + 1 < rows.length && direct(rows[i + 1]));
+    }
+
+    private static boolean direct(Sample row) { return row.kind == Kind.HEAD || row.kind == Kind.MANUAL; }
+
+    static Sample[] completeDownswing(Sample[] input, Timing timing, int split, int end,
+                                     double fps, int width, int height) {
+        int low = timing.lowPoint;
+        if (split < 0 || low <= split) return input;
+        int maxMissing = Math.max(1, (int) Math.round(fps * .067));
+        int start = Math.max(split, low - (int) Math.ceil(fps * .30));
+        int stop = Math.min(low, end);
+        double diagonal = Math.hypot(width, height);
+        Sample[] rows = input;
+        for (int left = start; left + 2 <= stop; left++) {
+            Sample a = input[left];
+            if (a.kind != Kind.HEAD || a.review || input[left + 1].kind != Kind.MISSING) continue;
+            int right = left + 2;
+            while (right <= stop && right - left <= maxMissing && input[right].kind == Kind.MISSING) right++;
+            if (right > stop) break;
+            Sample b = input[right];
+            if (b.kind != Kind.HEAD || b.review || b.point.y <= a.point.y || b.point.y > input[low].point.y) continue;
+            int span = right - left;
+            double maxDistance = diagonal * Math.min(.48, .23 * span * 30 / fps);
+            if (distance(a.point, b.point, width, height) > maxDistance) continue;
+            if (rows == input) rows = input.clone();
+            Point chord = b.point.minus(a.point);
+            Point prior = left > split ? input[left - 1].point : null;
+            Point next = right < stop ? input[right + 1].point : null;
+            Point entry = prior == null ? chord : gapTangent(a.point.minus(prior), chord, width, height);
+            Point exit = next == null ? chord : gapTangent(next.minus(b.point), chord, width, height);
+            for (int i = left + 1; i < right; i++) {
+                float t = (float) (i - left) / span;
+                Point point = hermite(a.point, b.point, entry, exit, t);
+                rows[i] = new Sample(point.clip(), Kind.DOWNSWING_ESTIMATE, true);
+            }
+        }
+        return rows;
+    }
+
+    private static Point gapTangent(Point direction, Point chord, int width, int height) {
+        double speed = Math.hypot(direction.x * width, direction.y * height);
+        if (speed < 1) return chord;
+        float scale = (float) (Math.hypot(chord.x * width, chord.y * height) / speed);
+        // Keep the neighboring direction and limit each slope so the arc stays within the anchors.
+        return new Point(boundedSlope(direction.x * scale, chord.x), boundedSlope(direction.y * scale, chord.y));
+    }
+
+    private static float boundedSlope(float slope, float chord) {
+        if (slope * chord <= 0) return 0;
+        return Math.copySign(Math.min(Math.abs(slope), 2 * Math.abs(chord)), chord);
+    }
+
+    static Sample[] follow(Sample[] input, double fps, int width, int height) {
+        Sample[] rows = input.clone();
+        int left = -1;
+        for (int i = 0; i < rows.length; i++) {
+            if (rows[i].kind == Kind.EXCLUDED) { left = -1; continue; }
+            if (rows[i].point == null) continue;
+            if (left >= 0 && i > left + 1 && !jump(rows[left], rows[i], i - left, fps, width, height)) {
+                bridge(rows, left, i, true);
+            }
+            left = i;
+        }
+        return rows;
+    }
+
+    private static void bridge(Sample[] rows, int left, int right, boolean curved) {
+        Point a = rows[left].point, b = rows[right].point;
+        Point delta = b.minus(a);
+        int span = right - left;
+        Point v0 = delta, v1 = delta;
+        if (curved && left > 0 && rows[left - 1].point != null) v0 = a.minus(rows[left - 1].point).times(span);
+        if (curved && right + 1 < rows.length && rows[right + 1].point != null) v1 = rows[right + 1].point.minus(b).times(span);
+        float cap = Math.max(.01f, 2.4f * a.distance(b));
+        Point zero = new Point(0, 0);
+        v0 = v0.times(Math.min(1, cap / Math.max(1e-6f, v0.distance(zero))));
+        v1 = v1.times(Math.min(1, cap / Math.max(1e-6f, v1.distance(zero))));
+        for (int i = left + 1; i < right; i++) {
+            float t = (float) (i - left) / span;
+            Point p = curved ? hermite(a, b, v0, v1, t) : mix(a, b, t);
+            rows[i] = new Sample(p.clip(), Kind.ESTIMATE, true);
+        }
+    }
+
+    private static Point hermite(Point a, Point b, Point entry, Point exit, float t) {
+        float u = 1 - t;
+        return a.times((1 + 2 * t) * u * u).plus(entry.times(t * u * u))
+                .plus(b.times((3 - 2 * t) * t * t)).minus(exit.times(t * t * u));
+    }
+
+    record Quality(boolean turn, int jumps, int heads, double span) {
+        boolean hasTrace(int width, int height) {
+            return heads >= 2 && span >= Math.min(width, height) * .02;
+        }
+
+        boolean usable(int width, int height) {
+            return turn && jumps == 0 && span >= Math.min(width, height) * .02;
+        }
+
+        boolean betterThan(Quality other) {
+            if (turn != other.turn) return turn;
+            if ((jumps == 0) != (other.jumps == 0)) return jumps == 0;
+            if (heads != other.heads) return heads > other.heads;
+            return span > other.span;
+        }
+    }
+
+    static Quality quality(Sample[] samples, double fps, int width, int height) {
+        int split = timing(samples, fps).split;
+        Point start = null;
+        double span = 0;
+        int jumps = 0, heads = 0, last = -1, topHeads = 0;
+        int aroundTop = Math.max(2, (int) Math.round(fps * .16));
+        for (int i = 0; i < samples.length; i++) {
+            Sample row = samples[i];
+            if (row.point == null) continue;
+            if (row.kind == Kind.HEAD) {
+                heads++;
+                if (split >= 0 && Math.abs(i - split) <= aroundTop) topHeads++;
+            }
+            boolean jumped = last >= 0 && jump(samples[last], row, i - last, fps, width, height);
+            if (jumped) jumps++;
+            if (jumped || i != last + 1 || start == null) start = row.point;
+            span = Math.max(span, distance(start, row.point, width, height));
+            last = i;
+        }
+        return new Quality(split >= 0 && topHeads >= 3, jumps, heads, span);
+    }
+
+    private static boolean jump(Sample a, Sample b, int frames, double fps, int width, int height) {
+        if (a.point == null || b.point == null || a.kind == Kind.MANUAL || b.kind == Kind.MANUAL) return false;
+        double limit = Math.min(.65, .14 * frames * 30 / fps);
+        return distance(a.point, b.point, width, height) > limit * Math.hypot(width, height);
+    }
+
+    static boolean[] segmentBreaks(Sample[] samples, double fps, int width, int height) {
+        boolean[] breaks = new boolean[samples.length];
+        for (int i = 1; i < samples.length; i++) {
+            Sample previous = samples[i - 1], current = samples[i];
+            if (previous.kind != Kind.DOWNSWING_ESTIMATE && current.kind != Kind.DOWNSWING_ESTIMATE) {
+                breaks[i] = jump(previous, current, 1, fps, width, height);
+            }
+        }
+        return breaks;
+    }
+
+    static java.util.BitSet repairTargets(Sample[] samples, double fps, int width, int height) {
+        boolean[] breaks = segmentBreaks(samples, fps, width, height);
+        var targets = new java.util.BitSet(samples.length);
+        int padding = Math.max(1, (int) Math.round(fps * .07));
+        for (int i = 0; i < samples.length; i++) {
+            if (samples[i].kind != Kind.HEAD || breaks[i]) {
+                targets.set(Math.max(0, i - padding), Math.min(samples.length, i + padding + 1));
+            }
+        }
+        return targets;
+    }
+
+    private static Point mix(Point a, Point b, float t) { return a.times(1 - t).plus(b.times(t)); }
+    private static double distance(Point a, Point b, int w, int h) { return Math.hypot((a.x - b.x) * w, (a.y - b.y) * h); }
+    private static boolean close(Point a, Point b, double bound, int w, int h) {
+        return a != null && b != null && distance(a, b, w, h) <= bound;
+    }
+
+    private static Point tangent(Point incoming, Point outgoing) {
+        return new Point(tangent(incoming.x, outgoing.x), tangent(incoming.y, outgoing.y));
+    }
+
+    private static float tangent(float incoming, float outgoing) {
+        // Limit the slope to the local motion, so the cubic stays inside the
+        // endpoints' bounds even when the club changes direction.
+        return incoming * outgoing > 0 ? 2 * incoming * outgoing / (incoming + outgoing) : 0;
+    }
+
+    static final class Renderer {
+        private final Drawing drawing;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path before = new Path(), after = new Path();
+        private final RectF bounds = new RectF();
+        private int rendered;
+
+        Renderer(Drawing drawing) { this.drawing = drawing; }
+
+        void draw(Canvas canvas, RectF area, int frame) {
+            draw(canvas, area, frame, drawing.shaft);
+        }
+
+        void draw(Canvas canvas, RectF area, int frame, Shaft shaft) {
+            if (area.isEmpty()) return;
+            if (frame < rendered || !bounds.equals(area)) {
+                before.rewind();
+                after.rewind();
+                rendered = 0;
+                bounds.set(area);
+            }
+            int end = Math.min(frame, drawing.end);
+            Point[] trace = drawing.trace;
+            for (int i = rendered + 1; i <= end; i++) {
+                Point a = trace[i - 1], b = trace[i];
+                if (drawing.breaks[i] || a == null || b == null) continue;
+                Point prev = i >= 2 && !drawing.breaks[i - 1] ? trace[i - 2] : null;
+                Point next = i < drawing.end && !drawing.breaks[i + 1] ? trace[i + 1] : null;
+                Point step = b.minus(a);
+                Point incoming = prev == null ? step : tangent(a.minus(prev), step);
+                Point outgoing = next == null ? step : tangent(step, next.minus(b));
+                Point c = a.plus(incoming.times(1f / 3));
+                Point d = b.minus(outgoing.times(1f / 3));
+                Path path = drawing.split >= 0 && i > drawing.split ? after : before;
+                path.moveTo(x(area, a), y(area, a));
+                path.cubicTo(x(area, c), y(area, c), x(area, d), y(area, d), x(area, b), y(area, b));
+            }
+            rendered = Math.max(0, end);
+            canvas.save();
+            canvas.clipRect(area);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            float stroke = Math.max(2.5f, drawing.style.width * Math.min(area.width(), area.height()) / 1080f);
+            paint.setStrokeWidth(stroke + 2f);
+            paint.setColor(0xb0000000);
+            canvas.drawPath(before, paint);
+            canvas.drawPath(after, paint);
+            paint.setStrokeWidth(stroke);
+            paint.setColor(drawing.style.before);
+            canvas.drawPath(before, paint);
+            paint.setColor(drawing.style.after);
+            canvas.drawPath(after, paint);
+            if (shaft != null && frame >= shaft.start) {
+                Point a = shaft.first, b = a.plus(shaft.second.minus(a).times(2.2f));
+                float shaftWidth = Math.max(2, Math.min(area.width(), area.height()) / 360f);
+                paint.setColor(0xb0000000);
+                paint.setStrokeWidth(shaftWidth + 2);
+                canvas.drawLine(x(area, a), y(area, a), x(area, b), y(area, b), paint);
+                paint.setColor(0xffffffff);
+                paint.setStrokeWidth(shaftWidth);
+                canvas.drawLine(x(area, a), y(area, a), x(area, b), y(area, b), paint);
+            }
+            canvas.restore();
+        }
+
+        private static float x(RectF area, Point point) { return area.left + point.x * area.width(); }
+        private static float y(RectF area, Point point) { return area.top + point.y * area.height(); }
+    }
+}

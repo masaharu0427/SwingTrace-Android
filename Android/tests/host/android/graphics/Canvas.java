@@ -1,0 +1,1 @@
+package android.graphics; public class Canvas {public void save(){} public void clipRect(RectF r){} public void drawPath(Path p,Paint a){} public void drawLine(float a,float b,float c,float d,Paint p){} public void restore(){}}
