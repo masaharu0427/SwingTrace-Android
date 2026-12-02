@@ -463,9 +463,9 @@ public final class MainActivity extends Activity {
             long seconds = Math.round((android.os.SystemClock.elapsedRealtime() - started) / 1000.0);
             operation += String.format(Locale.JAPAN, "  ·  今回の処理 %d分%02d秒", seconds / 60, seconds % 60);
             operation += String.format(Locale.JAPAN,
-                    "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d%s",
+                    "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d / 計算方式 %s%s",
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
-                    readNanos / 1e9, Detector.THREADS, secondPass ? " / 標準追跡へ切替あり" : "");
+                    readNanos / 1e9, Detector.THREADS, Detector.backend, secondPass ? " / 標準追跡へ切替あり" : "");
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);

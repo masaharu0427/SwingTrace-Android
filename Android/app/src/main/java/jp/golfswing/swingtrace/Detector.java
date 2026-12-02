@@ -10,6 +10,8 @@ import android.graphics.RectF;
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.providers.NNAPIFlags;
+import java.util.EnumSet;
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -27,7 +29,8 @@ final class Detector implements AutoCloseable {
     }
 
     private final OrtEnvironment env = OrtEnvironment.getEnvironment();
-    private final OrtSession session;
+    private OrtSession session;
+    private final File modelFile;
     private final String input;
     private FloatBuffer tensor;
     private int[] pixels = new int[0];
@@ -35,6 +38,10 @@ final class Detector implements AutoCloseable {
 
     /** CPU threads used by one inference. Compare the timings shown after analysis before changing it. */
     static final int THREADS = 4;
+    /** Try the phone's AI accelerator (NNAPI) first. Set to false to always use the CPU. */
+    static final boolean TRY_ACCELERATOR = true;
+    /** Which backend the last session used, shown after analysis. */
+    static String backend = "CPU";
     // Counters for one analysis. The analysis runs on a single worker thread.
     static int inferences;
     static long prepNanos, runNanos;
@@ -69,12 +76,32 @@ final class Detector implements AutoCloseable {
     }
 
     Detector(File model) throws Exception {
-        try (var options = new OrtSession.SessionOptions()) {
-            options.setIntraOpNumThreads(THREADS);
-            options.setInterOpNumThreads(1);
-            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-            session = env.createSession(model.toString(), options);
+        modelFile = model;
+        OrtSession created = null;
+        backend = "CPU";
+        if (TRY_ACCELERATOR) {
+            try (var options = new OrtSession.SessionOptions()) {
+                options.setIntraOpNumThreads(THREADS);
+                options.setInterOpNumThreads(1);
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16));
+                created = env.createSession(model.toString(), options);
+                backend = "NNAPI";
+            } catch (Throwable unavailable) {
+                // Not supported on this phone: fall back to the CPU below.
+                created = null;
+                backend = "CPU（高速回路は使えませんでした）";
+            }
         }
+        if (created == null) {
+            try (var options = new OrtSession.SessionOptions()) {
+                options.setIntraOpNumThreads(THREADS);
+                options.setInterOpNumThreads(1);
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                created = env.createSession(model.toString(), options);
+            }
+        }
+        session = created;
         input = session.getInputNames().iterator().next();
     }
 
@@ -200,6 +227,25 @@ final class Detector implements AutoCloseable {
             tensor.put(i + 2 * plane, (rgb & 0xff) / 255f);
         }
         tensor.limit(plane * 3);
+        try {
+            return runModel(modelWidth, modelHeight, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
+        } catch (Exception failure) {
+            if (!"NNAPI".equals(backend)) throw failure;
+            // The accelerator failed while running: switch to the CPU once and retry this frame.
+            session.close();
+            try (var options = new OrtSession.SessionOptions()) {
+                options.setIntraOpNumThreads(THREADS);
+                options.setInterOpNumThreads(1);
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                session = env.createSession(modelFile.toString(), options);
+            }
+            backend = "CPU（高速回路が途中で失敗したため切替）";
+            return runModel(modelWidth, modelHeight, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
+        }
+    }
+
+    private Result runModel(int modelWidth, int modelHeight, float scale, int px, int py,
+                            int cropLeft, int cropTop, int frameWidth, int frameHeight) throws Exception {
         try (var value = OnnxTensor.createTensor(env, tensor, new long[]{1, 3, modelHeight, modelWidth});
              var output = session.run(java.util.Collections.singletonMap(input, value))) {
             float[][] rows = ((float[][][]) output.get(0).getValue())[0];
