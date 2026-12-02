@@ -25,8 +25,6 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.MediaController;
 import android.widget.ProgressBar;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -43,7 +41,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends Activity {
     private static final int PICK = 23;
-    private static final String PREF_FOLLOW = "interpolate_follow";
     private static final String PREF_SESSION = "saved_session";
     private static final int BACKGROUND = 0xff101c21, PANEL = 0xff20363e;
     private static final int TEXT = 0xffeff7f6, MUTED = 0xffbfd2d4, ACCENT = 0xff68e5bd;
@@ -71,7 +68,7 @@ public final class MainActivity extends Activity {
     private final ShaftPlacement shaftPlacement = new ShaftPlacement();
     private Track.Style style = new Track.Style(BLUE, RED, 4);
     private int mode = HYBRID_MODE, frame, splitOverride = -1, endOverride = -1;
-    private boolean follow, busy;
+    private boolean busy;
     private volatile boolean cancelling;
     private volatile boolean destroyed;
     private volatile Thread activeJobThread;
@@ -89,7 +86,6 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        follow = getPreferences(MODE_PRIVATE).getBoolean(PREF_FOLLOW, false);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
@@ -181,7 +177,7 @@ public final class MainActivity extends Activity {
             add(content, label(clipName, 15, TEXT), 8);
             add(content, label(String.format(Locale.JAPAN, "%.1f秒  /  %.1f fps  /  解析 %d × %d",
                     clip.durationMs / 1000.0, clip.fps, clip.width, clip.height), 13, MUTED), 2);
-            if (!busy) buildRangeSelector(content);
+            if (!busy) buildRangeLimit(content);
             add(content, button("追跡モード  " + MODE_LABELS[mode], false, this::chooseMode), 6);
             if (samples == null) {
                 String action = canResumeAnalysis() ? "解析を再開する" : "自動追跡する";
@@ -206,52 +202,10 @@ public final class MainActivity extends Activity {
         if (frameView != null) showFrame(frame);
     }
 
-    private void buildRangeSelector(LinearLayout content) {
-        add(content, label("軌道の描画範囲", 14, MUTED), 10);
-        var options = new RadioGroup(this);
-        options.setOrientation(LinearLayout.VERTICAL);
-        var stop = rangeOption("体に隠れるまで");
-        var untilFollow = rangeOption("隠れた区間も補間してフォローまで");
-        options.addView(stop);
-        options.addView(untilFollow);
-        options.check(follow ? untilFollow.getId() : stop.getId());
-        options.setOnCheckedChangeListener((group, checkedId) -> {
-            if (checkedId == untilFollow.getId() || checkedId == stop.getId()) {
-                selectRange(checkedId == untilFollow.getId());
-            }
-        });
-        add(content, options, 0);
+    private void buildRangeLimit(LinearLayout content) {
         rangeLimit = label("", 13, MUTED);
         add(content, rangeLimit, 0);
         refreshRangeLimit();
-    }
-
-    private RadioButton rangeOption(String text) {
-        var option = new RadioButton(this);
-        option.setId(View.generateViewId());
-        option.setLayoutParams(new RadioGroup.LayoutParams(-1, -2));
-        option.setText(text);
-        option.setTextColor(TEXT);
-        option.setTextSize(14);
-        option.setMinHeight(dp(48));
-        option.setButtonTintList(new ColorStateList(
-                new int[][]{new int[]{android.R.attr.state_checked}, new int[0]},
-                new int[]{ACCENT, MUTED}));
-        return option;
-    }
-
-    private void selectRange(boolean interpolateFollow) {
-        follow = interpolateFollow;
-        getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_FOLLOW, follow).apply();
-        // A newly selected range supersedes the previous manual endpoint.
-        endOverride = -1;
-        refreshRangeLimit();
-        if (samples != null) {
-            updateDrawing();
-            int last = drawing.lastTraceFrame();
-            if (last >= 0) showFrame(last);
-            else refreshReview();
-        }
     }
 
     private void refreshRangeLimit() {
@@ -719,9 +673,9 @@ public final class MainActivity extends Activity {
     private void updateDrawing() {
         Track.Timing timing = Track.timing(samples, clip.fps);
         int split = splitOverride >= 0 ? splitOverride : timing.split();
-        int end = endOverride >= 0 ? endOverride : follow ? samples.length - 1 : timing.end();
+        int end = endOverride >= 0 ? endOverride : samples.length - 1;
         Track.Sample[] displayed = Track.completeDownswing(samples, timing, split, end, clip.fps, clip.width, clip.height);
-        if (follow) displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
+        displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
         boolean[] breaks = Track.segmentBreaks(displayed, clip.fps, clip.width, clip.height);
         Track.Point[] trace = TrajectoryFit.smooth(displayed, breaks, split, end, timing.lowPoint(),
                 clip.fps, clip.width, clip.height);
