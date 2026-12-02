@@ -53,8 +53,11 @@ final class FrameTracking {
     @FunctionalInterface
     interface Detect { Detector.Result at(int index) throws Exception; }
 
+    /** Middle frames use one quick pass instead of up to four. Set false to restore the full retry. */
+    static final boolean LIGHT_MIDDLE = true;
+
     static Detector.Result anchor(Detector detector, Bitmap frame, boolean retry) throws Exception {
-        if (retry) return detector.detect(frame, 640, true);
+        if (retry) return LIGHT_MIDDLE ? detector.detect(frame, 480, false) : detector.detect(frame, 640, true);
         Detector.Result fast = detector.detect(frame, 480, false);
         return fast.confidence() < .36f ? detector.retryStandard(frame) : fast;
     }
