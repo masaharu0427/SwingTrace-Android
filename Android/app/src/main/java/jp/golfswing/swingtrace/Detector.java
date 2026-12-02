@@ -39,7 +39,7 @@ final class Detector implements AutoCloseable {
     /** CPU threads used by one inference. Compare the timings shown after analysis before changing it. */
     static final int THREADS = 4;
     /** Try the phone's AI accelerator (NNAPI) first. Set to false to always use the CPU. */
-    static final boolean TRY_ACCELERATOR = true;
+    static final boolean TRY_ACCELERATOR = false;
     /** Which backend the last session used, shown after analysis. */
     static String backend = "CPU";
     // Counters for one analysis. The analysis runs on a single worker thread.
