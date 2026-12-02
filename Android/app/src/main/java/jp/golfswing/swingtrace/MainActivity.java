@@ -430,6 +430,7 @@ public final class MainActivity extends Activity {
             readNanos = 0;
             secondPass = false;
             segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = 0;
+            FrameTracking.resetStats();
             Analysis analysis = hybrid ? analyzeHybrid(input, storage)
                     : new Analysis(analyzeClip(input, storage, size, useSequentialReader), false);
             VideoOutput.checkCancelled();
@@ -468,6 +469,13 @@ public final class MainActivity extends Activity {
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
+            if (FrameTracking.fillCalls > 0) operation += String.format(Locale.JAPAN,
+                    "\nコマ間追跡の判定 %d回（成功 %d / 区間端のAIが弱い %d / 移動が大きすぎる %d / 追跡が途切れた %d / 前後で不一致 %d）"
+                            + "\nパッチ照合 %d回（画面端 %d / コントラスト不足 %d / 類似度不足 %d）",
+                    FrameTracking.fillCalls, FrameTracking.fillOk, FrameTracking.failAnchor,
+                    FrameTracking.failDistance, FrameTracking.failFollow, FrameTracking.failMismatch,
+                    FrameTracking.matchCalls, FrameTracking.nullEdge, FrameTracking.nullContrast,
+                    FrameTracking.nullCost);
             showEditor();
         });
     }

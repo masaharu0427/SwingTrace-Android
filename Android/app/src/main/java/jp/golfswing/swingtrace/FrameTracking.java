@@ -13,6 +13,15 @@ final class FrameTracking {
 
     static final String CACHE_KEY = "scan-v5-hybrid-compat";
 
+    // Why frame-to-frame tracking succeeds or fails. Counted per analysis on the worker thread.
+    static int fillCalls, fillOk, failAnchor, failDistance, failFollow, failMismatch;
+    static int matchCalls, nullEdge, nullContrast, nullCost;
+
+    static void resetStats() {
+        fillCalls = fillOk = failAnchor = failDistance = failFollow = failMismatch = 0;
+        matchCalls = nullEdge = nullContrast = nullCost = 0;
+    }
+
     record Gray(int width, int height, byte[] pixels) {
         static Gray from(Bitmap frame) {
             int sourceWidth = frame.getWidth(), sourceHeight = frame.getHeight();
@@ -70,18 +79,26 @@ final class FrameTracking {
 
     private static boolean fill(Gray[] frames, Detector.Result[] results, int left, int right) {
         if (right - left < 2) return true;
+        fillCalls++;
         Detector.Result a = results[left], b = results[right];
-        if (a.confidence() < .28f || b.confidence() < .28f) return false;
+        if (a.confidence() < .28f || b.confidence() < .28f) {
+            failAnchor++;
+            return false;
+        }
         Track.Point start = a.heads().get(0).center(), end = b.heads().get(0).center();
         int span = right - left;
         Gray size = frames[left];
-        if (distance(size, start, end) > Math.hypot(size.width, size.height) * .12 * span) return false;
+        if (distance(size, start, end) > Math.hypot(size.width, size.height) * .12 * span) {
+            failDistance++;
+            return false;
+        }
         Track.Point[] forward = follow(frames, left, right, start, end);
         Track.Point[] backward = follow(frames, right, left, end, start);
-        boolean complete = true;
+        boolean complete = true, lostTrack = false;
         for (int offset = 1; offset < span; offset++) {
             Track.Point f = forward[offset], r = backward[span - offset];
             if (f == null || r == null || distance(size, f, r) > 11) {
+                if (f == null || r == null) lostTrack = true;
                 complete = false;
                 continue;
             }
@@ -90,6 +107,9 @@ final class FrameTracking {
             results[left + offset] = new Detector.Result(List.of(
                     new Detector.Hit(point.x(), point.y(), .02f, .02f, .40f, TRACKED_LABEL)), null);
         }
+        if (complete) fillOk++;
+        else if (lostTrack) failFollow++;
+        else failMismatch++;
         return complete;
     }
 
@@ -113,7 +133,11 @@ final class FrameTracking {
 
     private static Track.Point match(Gray before, Gray after, Track.Point point, Track.Point predicted) {
         int x = Math.round(point.x() * before.width), y = Math.round(point.y() * before.height);
-        if (!before.fits(x, y)) return null;
+        matchCalls++;
+        if (!before.fits(x, y)) {
+            nullEdge++;
+            return null;
+        }
         int px = Math.round(predicted.x() * after.width), py = Math.round(predicted.y() * after.height);
         var patch = new int[25];
         int index = 0, mean = 0;
@@ -127,7 +151,10 @@ final class FrameTracking {
         mean /= patch.length;
         int contrast = 0;
         for (int value : patch) contrast += Math.abs(value - mean);
-        if (contrast < patch.length * 7) return null;
+        if (contrast < patch.length * 7) {
+            nullContrast++;
+            return null;
+        }
         double best = Double.POSITIVE_INFINITY;
         int bestX = px, bestY = py;
         for (int cy = py - 14; cy <= py + 14; cy += 2) {
@@ -145,6 +172,10 @@ final class FrameTracking {
                 if (cost < best) { best = cost; bestX = cx; bestY = cy; }
             }
         }
-        return best <= 29 ? new Track.Point((float) bestX / after.width, (float) bestY / after.height) : null;
+        if (best > 29) {
+            nullCost++;
+            return null;
+        }
+        return new Track.Point((float) bestX / after.width, (float) bestY / after.height);
     }
 }

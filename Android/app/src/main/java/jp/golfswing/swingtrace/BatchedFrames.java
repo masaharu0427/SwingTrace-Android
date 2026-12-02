@@ -10,7 +10,7 @@ import java.util.List;
 
 /** Bounded batches from the same retriever used by timestamp-based compatibility reads. */
 final class BatchedFrames implements AutoCloseable {
-    private static final int BATCH = 4;
+    private final int batch;
     private final Clip clip;
     private final MediaMetadataRetriever reader;
     private final long[] timestamps;
@@ -21,6 +21,9 @@ final class BatchedFrames implements AutoCloseable {
 
     BatchedFrames(Clip clip, boolean allowBatch) {
         this.clip = clip;
+        // Each batch decodes from the previous key frame, so larger batches read less often.
+        // Keep memory bounded: up to 8 frames only for small videos.
+        batch = (long) clip.originalWidth * clip.originalHeight <= 1_100_000 ? 8 : 4;
         timestamps = allowBatch && (long) clip.originalWidth * clip.originalHeight <= 2_500_000
                 ? videoTimestamps(clip) : new long[0];
         reader = clip.open();
@@ -36,7 +39,7 @@ final class BatchedFrames implements AutoCloseable {
             try {
                 if (firstIndex < 0 || source < firstIndex || source >= firstIndex + frames.size()) {
                     releaseFrames();
-                    frames = reader.getFramesAtIndex(source, Math.min(BATCH, timestamps.length - source));
+                    frames = reader.getFramesAtIndex(source, Math.min(batch, timestamps.length - source));
                     firstIndex = source;
                     if (frames == null || frames.isEmpty()) throw new IllegalStateException("Empty frame batch");
                 }
