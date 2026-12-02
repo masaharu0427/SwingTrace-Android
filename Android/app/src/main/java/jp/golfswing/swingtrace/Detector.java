@@ -33,6 +33,18 @@ final class Detector implements AutoCloseable {
     private int[] pixels = new int[0];
     private Paint filter;
 
+    /** CPU threads used by one inference. Compare the timings shown after analysis before changing it. */
+    static final int THREADS = 4;
+    // Counters for one analysis. The analysis runs on a single worker thread.
+    static int inferences;
+    static long prepNanos, runNanos;
+
+    static void resetStats() {
+        inferences = 0;
+        prepNanos = 0;
+        runNanos = 0;
+    }
+
     Detector(Context context) throws Exception {
         this(installModel(context));
     }
@@ -58,7 +70,7 @@ final class Detector implements AutoCloseable {
 
     Detector(File model) throws Exception {
         try (var options = new OrtSession.SessionOptions()) {
-            options.setIntraOpNumThreads(2);
+            options.setIntraOpNumThreads(THREADS);
             options.setInterOpNumThreads(1);
             options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
             session = env.createSession(model.toString(), options);
@@ -144,6 +156,7 @@ final class Detector implements AutoCloseable {
 
     private Result infer(Bitmap frame, int side, Rect source) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        long started = System.nanoTime();
         float scale = Math.min((float) side / source.width(), (float) side / source.height());
         int w = Math.max(1, Math.round(source.width() * scale));
         int h = Math.max(1, Math.round(source.height() * scale));
@@ -162,8 +175,15 @@ final class Detector implements AutoCloseable {
         } finally {
             prepared.recycle();
         }
-        return inferPixels(pixels, modelWidth, modelHeight, scale, px, py, source.left, source.top,
-                frame.getWidth(), frame.getHeight());
+        long afterPrep = System.nanoTime();
+        prepNanos += afterPrep - started;
+        try {
+            return inferPixels(pixels, modelWidth, modelHeight, scale, px, py, source.left, source.top,
+                    frame.getWidth(), frame.getHeight());
+        } finally {
+            runNanos += System.nanoTime() - afterPrep;
+            inferences++;
+        }
     }
 
     Result inferPixels(int[] rgbPixels, int modelWidth, int modelHeight, float scale, int px, int py,

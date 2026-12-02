@@ -72,6 +72,9 @@ public final class MainActivity extends Activity {
     private volatile boolean cancelling;
     private volatile boolean destroyed;
     private volatile Thread activeJobThread;
+    // Timing details shown after analysis. They are written by the worker thread only.
+    private volatile boolean secondPass;
+    private long readNanos;
     private String clipName = "";
     private String operation = "";
     private VideoOutput.Preview preview;
@@ -421,6 +424,9 @@ public final class MainActivity extends Activity {
         boolean useSequentialReader = mode != COMPATIBLE_MODE && !resumeCompatible;
         long started = android.os.SystemClock.elapsedRealtime();
         runJob("SwingTraceモデルを読み込んでいます…", () -> {
+            Detector.resetStats();
+            readNanos = 0;
+            secondPass = false;
             Analysis analysis = hybrid ? analyzeHybrid(input, storage)
                     : new Analysis(analyzeClip(input, storage, size, useSequentialReader), false);
             VideoOutput.checkCancelled();
@@ -452,6 +458,10 @@ public final class MainActivity extends Activity {
             if (found.standardFallback) operation = "標準追跡（互換読み込み）に切替  ·  " + operation;
             long seconds = Math.round((android.os.SystemClock.elapsedRealtime() - started) / 1000.0);
             operation += String.format(Locale.JAPAN, "  ·  今回の処理 %d分%02d秒", seconds / 60, seconds % 60);
+            operation += String.format(Locale.JAPAN,
+                    "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d%s",
+                    Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
+                    readNanos / 1e9, Detector.THREADS, secondPass ? " / 標準追跡へ切替あり" : "");
             showEditor();
         });
     }
@@ -509,6 +519,7 @@ public final class MainActivity extends Activity {
         }
 
         VideoOutput.checkCancelled();
+        secondPass = true;
         updateProgress("時短追跡で線が見つからなかったため、標準追跡で再確認しています…", 0);
         List<Detector.Result> standard = analyzeClip(input, storage, 640, false);
         if (!traceQuality(input, standard).hasTrace(input.width, input.height)) {
@@ -558,7 +569,9 @@ public final class MainActivity extends Activity {
         int stride = Math.max(3, Math.min(10, (int) Math.round(input.fps / 6)));
         long savedAt = android.os.SystemClock.elapsedRealtime();
         try (var reader = new BatchedFrames(input, true)) {
+            long firstReadStart = System.nanoTime();
             Bitmap initial = reader.frame(first);
+            readNanos += System.nanoTime() - firstReadStart;
             FrameTracking.Gray previous;
             try {
                 if (results.isEmpty()) results.add(FrameTracking.anchor(detector, initial, false));
@@ -574,7 +587,9 @@ public final class MainActivity extends Activity {
                 try {
                     for (int offset = 1; offset < images.length; offset++) {
                         VideoOutput.checkCancelled();
+                        long frameReadStart = System.nanoTime();
                         Bitmap frame = reader.frame(left + offset);
+                        readNanos += System.nanoTime() - frameReadStart;
                         images[offset] = frame;
                         gray[offset] = FrameTracking.Gray.from(frame);
                     }
@@ -635,7 +650,9 @@ public final class MainActivity extends Activity {
                 if (repair != null && !repair.targets.get(i)) {
                     results.add(repair.base.get(i));
                 } else {
+                    long readStart = System.nanoTime();
                     Bitmap bitmap = input.readSample(reader, input.time(i), sequential).bitmap();
+                    readNanos += System.nanoTime() - readStart;
                     try { results.add(detector.detect(bitmap, size, adaptive)); }
                     finally { bitmap.recycle(); }
                 }
@@ -645,7 +662,8 @@ public final class MainActivity extends Activity {
                     lastSaved = now;
                 }
                 if (i % 3 == 0 || i + 1 == input.frameCount)
-                    updateProgress((repair == null ? "クラブヘッドを追跡中  " : "不確かな区間を再確認中  ")
+                    updateProgress((secondPass ? "【2回目の解析】" : "")
+                                    + (repair == null ? "クラブヘッドを追跡中  " : "不確かな区間を再確認中  ")
                                     + (i + 1) + " / " + input.frameCount + " コマ",
                             (i + 1) * 99 / input.frameCount);
             }
