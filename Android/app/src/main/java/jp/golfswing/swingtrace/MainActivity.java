@@ -75,6 +75,8 @@ public final class MainActivity extends Activity {
     // Timing details shown after analysis. They are written by the worker thread only.
     private volatile boolean secondPass;
     private long readNanos;
+    // Hybrid mode: AI calls at segment ends versus AI calls that fill in a failed segment.
+    private int segments, failedSegments, anchorCalls, anchorInferences, middleCalls, middleInferences;
     private String clipName = "";
     private String operation = "";
     private VideoOutput.Preview preview;
@@ -427,6 +429,7 @@ public final class MainActivity extends Activity {
             Detector.resetStats();
             readNanos = 0;
             secondPass = false;
+            segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = 0;
             Analysis analysis = hybrid ? analyzeHybrid(input, storage)
                     : new Analysis(analyzeClip(input, storage, size, useSequentialReader), false);
             VideoOutput.checkCancelled();
@@ -462,6 +465,9 @@ public final class MainActivity extends Activity {
                     "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d%s",
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
                     readNanos / 1e9, Detector.THREADS, secondPass ? " / 標準追跡へ切替あり" : "");
+            if (segments > 0) operation += String.format(Locale.JAPAN,
+                    "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
+                    segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
             showEditor();
         });
     }
@@ -593,9 +599,20 @@ public final class MainActivity extends Activity {
                         images[offset] = frame;
                         gray[offset] = FrameTracking.Gray.from(frame);
                     }
+                    int inferencesBefore = Detector.inferences;
                     Detector.Result end = FrameTracking.anchor(detector, images[images.length - 1], false);
-                    Detector.Result[] tracked = FrameTracking.between(gray, results.get(left), end,
-                            index -> FrameTracking.anchor(detector, images[index], true));
+                    anchorCalls++;
+                    anchorInferences += Detector.inferences - inferencesBefore;
+                    int middleBefore = middleCalls;
+                    Detector.Result[] tracked = FrameTracking.between(gray, results.get(left), end, index -> {
+                        int before = Detector.inferences;
+                        Detector.Result found = FrameTracking.anchor(detector, images[index], true);
+                        middleCalls++;
+                        middleInferences += Detector.inferences - before;
+                        return found;
+                    });
+                    segments++;
+                    if (middleCalls > middleBefore) failedSegments++;
                     for (int i = 1; i < tracked.length; i++) results.add(tracked[i]);
                 } finally {
                     for (Bitmap bitmap : images) if (bitmap != null) bitmap.recycle();
