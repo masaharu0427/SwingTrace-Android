@@ -8,6 +8,7 @@ import java.util.List;
 final class FrameTracking {
     private static final int MAX_SIDE = 480;
     private static final int PATCH = 4;
+    private static final int MIN_CONTRAST = 3;
     private static final Detector.Result MISSING = new Detector.Result(List.of(), null);
     static final int TRACKED_LABEL = 3;
 
@@ -15,11 +16,13 @@ final class FrameTracking {
 
     // Why frame-to-frame tracking succeeds or fails. Counted per analysis on the worker thread.
     static int fillCalls, fillOk, failAnchor, failDistance, failFollow, failMismatch;
-    static int matchCalls, nullEdge, nullContrast, nullCost;
+    static int matchCalls, nullEdge, nullContrast, nullCost, contrastMax;
+    static long contrastTotal;
 
     static void resetStats() {
         fillCalls = fillOk = failAnchor = failDistance = failFollow = failMismatch = 0;
-        matchCalls = nullEdge = nullContrast = nullCost = 0;
+        matchCalls = nullEdge = nullContrast = nullCost = contrastMax = 0;
+        contrastTotal = 0;
     }
 
     record Gray(int width, int height, byte[] pixels) {
@@ -151,8 +154,11 @@ final class FrameTracking {
         mean /= patch.length;
         int contrast = 0;
         for (int value : patch) contrast += Math.abs(value - mean);
-        if (contrast < patch.length * 7) {
+        // Night footage has little contrast around the head; the forward/backward check still guards results.
+        if (contrast < patch.length * MIN_CONTRAST) {
             nullContrast++;
+            contrastTotal += contrast / patch.length;
+            contrastMax = Math.max(contrastMax, contrast / patch.length);
             return null;
         }
         double best = Double.POSITIVE_INFINITY;
