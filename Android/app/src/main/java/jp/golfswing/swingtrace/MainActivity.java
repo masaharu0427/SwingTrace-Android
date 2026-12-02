@@ -471,11 +471,13 @@ public final class MainActivity extends Activity {
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
             if (FrameTracking.fillCalls > 0) operation += String.format(Locale.JAPAN,
                     "\nコマ間追跡の判定 %d回（成功 %d / 区間端のAIが弱い %d / 移動が大きすぎる %d / 追跡が途切れた %d / 前後で不一致 %d）"
-                            + "\nパッチ照合 %d回（画面端 %d / コントラスト不足 %d / 類似度不足 %d）",
+                            + "\nパッチ照合 %d回（画面端 %d / コントラスト不足 %d / 類似度不足 %d / 不足時の平均差 %d・最大 %d）",
                     FrameTracking.fillCalls, FrameTracking.fillOk, FrameTracking.failAnchor,
                     FrameTracking.failDistance, FrameTracking.failFollow, FrameTracking.failMismatch,
                     FrameTracking.matchCalls, FrameTracking.nullEdge, FrameTracking.nullContrast,
-                    FrameTracking.nullCost);
+                    FrameTracking.nullCost,
+                    FrameTracking.nullContrast > 0 ? FrameTracking.contrastTotal / FrameTracking.nullContrast : 0,
+                    FrameTracking.contrastMax);
             showEditor();
         });
     }
