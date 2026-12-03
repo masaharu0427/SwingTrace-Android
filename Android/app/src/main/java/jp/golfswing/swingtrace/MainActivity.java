@@ -94,7 +94,51 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
-        restoreSession();
+        // Only a fresh launch opens a shared video; a recreated activity keeps its session.
+        Uri incoming = state == null ? incomingVideo(getIntent()) : null;
+        if (incoming != null) openSharedVideo(incoming);
+        else restoreSession();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        Uri incoming = incomingVideo(intent);
+        if (incoming == null) return;
+        if (busy) {
+            if (status != null) status.setText("処理中のため受け取った動画を開けません。終了後に共有し直してください。");
+            return;
+        }
+        openSharedVideo(incoming);
+    }
+
+    /** Video sent by GolfAutoCapture (ACTION_VIEW) or shared from Photos (ACTION_SEND). */
+    @SuppressWarnings("deprecation") // The typed getParcelableExtra needs API 33; minSdk is 29.
+    private static Uri incomingVideo(Intent intent) {
+        if (intent == null) return null;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) return intent.getData();
+        if (Intent.ACTION_SEND.equals(intent.getAction())) {
+            return intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        }
+        return null;
+    }
+
+    /** Opens a shared video the same way as a picked one, discarding a stored session that was not loaded. */
+    private void openSharedVideo(Uri uri) {
+        clearPreview(); // Leave the MP4 check screen; an unsaved check video is discarded.
+        DetectionCache staleCache = null;
+        Uri staleUri = null;
+        if (clip == null) {
+            String encoded = getPreferences(MODE_PRIVATE).getString(PREF_SESSION, "");
+            if (!encoded.isEmpty()) {
+                try {
+                    SessionState stored = SessionState.parse(encoded);
+                    staleCache = new DetectionCache(getFilesDir(), stored.id());
+                    staleUri = Uri.parse(stored.uri());
+                } catch (org.json.JSONException | IllegalArgumentException ignored) {}
+            }
+        }
+        openVideo(uri, staleCache, staleUri);
     }
 
     private void restoreSession() {
@@ -378,15 +422,18 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != PICK || result != RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
+        openVideo(data.getData(), null, null);
+    }
+
+    private void openVideo(Uri uri, DetectionCache staleCache, Uri staleUri) {
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (SecurityException unsupported) {
             android.util.Log.w("SwingTrace", "This provider could not persist access to the video", unsupported);
         }
         runJob("動画を読み込んでいます…", () -> new Clip(this, uri), selected -> {
-            Uri previous = clip == null ? null : clip.uri;
-            DetectionCache oldCache = cache;
+            Uri previous = clip == null ? staleUri : clip.uri;
+            DetectionCache oldCache = clip == null ? staleCache : cache;
             sessionId = java.util.UUID.randomUUID().toString();
             cache = new DetectionCache(getFilesDir(), sessionId);
             clip = selected;
