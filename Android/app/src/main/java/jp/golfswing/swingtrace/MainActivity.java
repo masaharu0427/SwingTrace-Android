@@ -513,6 +513,8 @@ public final class MainActivity extends Activity {
                     "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d / 計算方式 %s%s",
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
                     readNanos / 1e9, Detector.THREADS, Detector.backend, secondPass ? " / 標準追跡へ切替あり" : "");
+            if (Detector.backgroundRejected > 0) operation += String.format(Locale.JAPAN,
+                    "\n電線など動かない背景をヘッド候補から除外 %d件", Detector.backgroundRejected);
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
@@ -535,10 +537,12 @@ public final class MainActivity extends Activity {
             List<Detector.Result> detected;
             boolean sequential = useSequentialReader;
             try {
+                prepareBackground(input, detector, sequential, false);
                 detected = scan(input, storage, detector, size, sequential, true, null);
             } catch (Clip.SequentialReadFailure retry) {
                 VideoOutput.checkCancelled();
                 updateProgress("互換モードでコマを読み込んでいます…", 0);
+                prepareBackground(input, detector, false, false);
                 detected = scan(input, storage, detector, size, false, true, null);
                 sequential = false;
             }
@@ -572,9 +576,37 @@ public final class MainActivity extends Activity {
 
     private record Analysis(List<Detector.Result> results, boolean standardFallback) {}
 
+    /**
+     * Gives the detector the clip's first frame, read the same way as the scan that follows,
+     * so wires and poles that never move can be told apart from the head. Optional: if the
+     * frame cannot be read, analysis continues without this check.
+     */
+    private void prepareBackground(Clip input, Detector detector, boolean sequential, boolean batched)
+            throws InterruptedException {
+        if (!detector.needsBackground()) return;
+        Bitmap first = null;
+        try {
+            if (batched) {
+                try (var reader = new BatchedFrames(input, true)) { first = reader.frame(0); }
+            } else {
+                try (Clip.FrameReader reader = input.openFrames(input.time(0), sequential, false)) {
+                    first = input.readSample(reader, input.time(0), sequential).bitmap();
+                }
+            }
+            detector.useBackground(first);
+        } catch (InterruptedException cancelled) {
+            throw cancelled;
+        } catch (Exception unavailable) {
+            android.util.Log.w("SwingTrace", "First frame for the background check was not available", unavailable);
+        } finally {
+            if (first != null) first.recycle();
+        }
+    }
+
     private Analysis analyzeHybrid(Clip input, DetectionCache storage) throws Exception {
         List<Detector.Result> quick;
         try (Detector detector = new Detector(this)) {
+            prepareBackground(input, detector, false, true);
             quick = scanHybrid(input, storage, detector);
             if (traceQuality(input, quick).hasTrace(input.width, input.height)) {
                 return new Analysis(recoverImpact(input, detector, quick), false);
@@ -670,7 +702,8 @@ public final class MainActivity extends Activity {
                     });
                     segments++;
                     if (middleCalls > middleBefore) failedSegments++;
-                    for (int i = 1; i < tracked.length; i++) results.add(tracked[i]);
+                    // Frame-to-frame tracking does not go through the detector; check it the same way.
+                    for (int i = 1; i < tracked.length; i++) results.add(detector.withoutBackground(images[i], tracked[i]));
                 } finally {
                     for (Bitmap bitmap : images) if (bitmap != null) bitmap.recycle();
                 }
