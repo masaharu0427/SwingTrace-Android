@@ -9,8 +9,8 @@ android {
         applicationId 'jp.golfswing.swingtrace.v1025'
         minSdk 29
         targetSdk 34
-        versionCode 38
-        versionName '1.0.37'
+        versionCode 39
+        versionName '1.0.38'
         ndk { abiFilters 'arm64-v8a' }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
@@ -21,5 +21,5 @@ android {
 }
 
 dependencies {
-    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.23.2'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
 }

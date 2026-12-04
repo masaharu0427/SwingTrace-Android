@@ -345,8 +345,8 @@ final class Detector implements AutoCloseable {
             head = Math.max(head, b);
             hand = Math.max(hand, c);
         }
-        boolean pinned = shaft >= .999f && head >= .999f && hand >= .999f;
-        boolean handsOnly = hand >= .999f && head <= .001f && shaft <= .001f;
+        boolean pinned = shaft >= .99f && head >= .99f && hand >= .99f;
+        boolean handsOnly = hand >= .99f && head < .02f && shaft < .02f;
         return pinned || handsOnly;
     }
 
