@@ -53,6 +53,18 @@ final class FrameTracking {
         boolean fits(int x, int y) { return x >= PATCH && y >= PATCH && x < width - PATCH && y < height - PATCH; }
     }
 
+    /** True when two frames are practically the same picture (mean difference under half a gray level). */
+    static boolean sameImage(Gray a, Gray b) {
+        if (a == null || b == null || a.width != b.width || a.height != b.height) return false;
+        long total = 0;
+        int count = 0;
+        for (int i = 0; i < a.pixels.length; i += 7) {
+            total += Math.abs((a.pixels[i] & 255) - (b.pixels[i] & 255));
+            count++;
+        }
+        return count > 0 && total * 2 < count;
+    }
+
     @FunctionalInterface
     interface Detect { Detector.Result at(int index) throws Exception; }
 
