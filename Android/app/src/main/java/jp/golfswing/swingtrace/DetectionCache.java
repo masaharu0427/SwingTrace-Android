@@ -31,12 +31,12 @@ final class DetectionCache {
     }
 
     static String scanKey(int size, boolean sequential, boolean adaptive) {
-        return "scan-v2-" + size + (sequential ? "-seq" : "-compat")
+        return "scan-v3-" + (Detector.backgroundEnabled ? "bg-" : "") + size + (sequential ? "-seq" : "-compat")
                 + (adaptive ? "-adaptive" : "-full");
     }
 
     boolean hasHybridCheckpoint(int frameCount) {
-        return hasFrames(FrameTracking.CACHE_KEY, frameCount) || hasCheckpoint(640, false, frameCount);
+        return hasFrames(FrameTracking.cacheKey(), frameCount) || hasCheckpoint(640, false, frameCount);
     }
 
     private boolean hasFrames(String name, int total) {
