@@ -493,6 +493,7 @@ public final class MainActivity extends Activity {
             secondPass = false;
             segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = 0;
             framePairs = identicalPairs = 0;
+            BatchedFrames.firstRaw = null;
             FrameTracking.resetStats();
             Analysis analysis = hybrid ? analyzeHybrid(input, storage)
                     : new Analysis(analyzeClip(input, storage, size, useSequentialReader), false);
@@ -531,6 +532,7 @@ public final class MainActivity extends Activity {
                     readNanos / 1e9, Detector.THREADS, Detector.backend, secondPass ? " / 標準追跡へ切替あり" : "");
             if (Detector.backgroundRejected > 0) operation += String.format(Locale.JAPAN,
                     "\n電線など動かない背景をヘッド候補から除外 %d件", Detector.backgroundRejected);
+            operation += "\n" + inputCheck(saveInputIfSuspicious(direct, samples.length));
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
@@ -620,6 +622,35 @@ public final class MainActivity extends Activity {
     }
 
     private volatile String lastHybridLoading = "不明";
+
+    /** One line telling what the model saw first; separates a reader problem from a model problem. */
+    private static String inputCheck(String saved) {
+        return String.format(Locale.JAPAN, "AI入力の確認: 1回目 %s / 最高スコア ヘッド%.2f・シャフト%.2f・手%.2f / 元のコマ %s%s",
+                Detector.firstInputColor, Detector.firstHead, Detector.firstShaft, Detector.firstHand,
+                BatchedFrames.firstRaw == null ? "-" : BatchedFrames.firstRaw, saved);
+    }
+
+    /** Saves the first model input to Pictures/SwingTrace-diag when fewer than 60% of frames had a head. */
+    private String saveInputIfSuspicious(int heads, int frames) {
+        Bitmap image = Detector.firstInput;
+        if (image == null || heads >= frames * .6) return "";
+        try {
+            var values = new android.content.ContentValues();
+            String name = "SwingTrace_input_" + System.currentTimeMillis() + ".png";
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/png");
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/SwingTrace-diag");
+            Uri target = getContentResolver().insert(
+                    android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY), values);
+            if (target == null) return "";
+            try (var out = getContentResolver().openOutputStream(target)) {
+                image.compress(Bitmap.CompressFormat.PNG, 100, out);
+            }
+            return " / 入力画像を保存: Pictures/SwingTrace-diag/" + name;
+        } catch (Exception failed) {
+            return " / 入力画像を保存できませんでした";
+        }
+    }
     private int framePairs, identicalPairs;
     private String lastGraySize = "-";
     private int lastGrayMean = -1;
@@ -650,7 +681,7 @@ public final class MainActivity extends Activity {
                     FrameTracking.fillOk, FrameTracking.fillCalls, FrameTracking.failAnchor, FrameTracking.failDistance,
                     FrameTracking.failFollow, FrameTracking.failMismatch, identicalPairs, framePairs,
                     FrameTracking.matchCalls, FrameTracking.nullEdge, FrameTracking.nullContrast, FrameTracking.nullCost,
-                    lastGraySize, lastGrayMean));
+                    lastGraySize, lastGrayMean) + "\n" + inputCheck(saveInputIfSuspicious(0, 1)));
         }
     }
 

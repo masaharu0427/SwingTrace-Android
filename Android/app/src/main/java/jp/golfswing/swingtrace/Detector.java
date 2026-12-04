@@ -48,7 +48,17 @@ final class Detector implements AutoCloseable {
     /** Head or shaft-tip candidates dropped because the spot looked as it did in the first frame. */
     static int backgroundRejected;
 
+    // What the model received and returned on the first inference of an analysis (diagnostics).
+    static Bitmap firstInput;
+    static String firstInputColor = "-";
+    static float firstShaft = -1, firstHead = -1, firstHand = -1;
+    private boolean recordOutput;
+
     static void resetStats() {
+        if (firstInput != null) firstInput.recycle();
+        firstInput = null;
+        firstInputColor = "-";
+        firstShaft = firstHead = firstHand = -1;
         inferences = 0;
         backgroundRejected = 0;
         prepNanos = 0;
@@ -270,6 +280,17 @@ final class Detector implements AutoCloseable {
             canvas.drawColor(Color.rgb(114, 114, 114));
             canvas.drawBitmap(frame, source, new RectF(px, py, px + w, py + h), filter);
             prepared.getPixels(pixels, 0, modelWidth, 0, 0, modelWidth, modelHeight);
+            if (inferences == 0 && firstInput == null) {
+                firstInput = prepared.copy(Bitmap.Config.ARGB_8888, false);
+                long r = 0, g = 0, b = 0;
+                for (int i = 0; i < plane; i++) {
+                    r += (pixels[i] >>> 16) & 255;
+                    g += (pixels[i] >>> 8) & 255;
+                    b += pixels[i] & 255;
+                }
+                firstInputColor = modelWidth + "×" + modelHeight + " 平均色 " + r / plane + "/" + g / plane + "/" + b / plane;
+                recordOutput = true;
+            }
         } finally {
             prepared.recycle();
         }
@@ -320,6 +341,15 @@ final class Detector implements AutoCloseable {
         try (var value = OnnxTensor.createTensor(env, tensor, new long[]{1, 3, modelHeight, modelWidth});
              var output = session.run(java.util.Collections.singletonMap(input, value))) {
             float[][] rows = ((float[][][]) output.get(0).getValue())[0];
+            if (recordOutput && rows.length == 7) {
+                recordOutput = false;
+                firstShaft = firstHead = firstHand = 0;
+                for (int i = 0; i < rows[0].length; i++) {
+                    firstShaft = Math.max(firstShaft, rows[4][i]);
+                    firstHead = Math.max(firstHead, rows[5][i]);
+                    firstHand = Math.max(firstHand, rows[6][i]);
+                }
+            }
             return decode(rows, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
         }
     }
