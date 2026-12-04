@@ -621,6 +621,8 @@ public final class MainActivity extends Activity {
 
     private volatile String lastHybridLoading = "不明";
     private int framePairs, identicalPairs;
+    private String lastGraySize = "-";
+    private int lastGrayMean = -1;
 
     private Analysis analyzeHybrid(Clip input, DetectionCache storage) throws Exception {
         List<Detector.Result> quick;
@@ -640,12 +642,15 @@ public final class MainActivity extends Activity {
                     "時短追跡でクラブヘッドの連続した軌道を検出できませんでした。%n"
                             + "（診断: ヘッド候補のあるコマ %d / %d、軌道上のヘッド %d、広がり %.0fpx、"
                             + "AI推論 %d回、背景除外 %s・%d件、読み込み %s、"
-                            + "コマ間追跡 成功%d/%d（AI弱%d・距離%d・途切れ%d・不一致%d）、同じ画像の連続 %d/%d）",
+                            + "コマ間追跡 成功%d/%d（AI弱%d・距離%d・途切れ%d・不一致%d）、同じ画像の連続 %d/%d、"
+                            + "パッチ照合 %d回（画面端%d・コントラスト不足%d・類似度不足%d）、画像サイズ %s、平均の明るさ %d）",
                     found, quick.size(), quality.heads(), quality.span(), Detector.inferences,
                     Detector.backgroundEnabled ? (detector.needsBackground() ? "未設定" : "オン") : "オフ",
                     Detector.backgroundRejected, lastHybridLoading,
                     FrameTracking.fillOk, FrameTracking.fillCalls, FrameTracking.failAnchor, FrameTracking.failDistance,
-                    FrameTracking.failFollow, FrameTracking.failMismatch, identicalPairs, framePairs));
+                    FrameTracking.failFollow, FrameTracking.failMismatch, identicalPairs, framePairs,
+                    FrameTracking.matchCalls, FrameTracking.nullEdge, FrameTracking.nullContrast, FrameTracking.nullCost,
+                    lastGraySize, lastGrayMean));
         }
     }
 
@@ -715,6 +720,8 @@ public final class MainActivity extends Activity {
                         // Diagnostic: a reader that hands out the same picture twice breaks frame-to-frame tracking.
                         framePairs++;
                         if (FrameTracking.sameImage(gray[offset - 1], gray[offset])) identicalPairs++;
+                        lastGraySize = gray[offset].width() + "×" + gray[offset].height();
+                        lastGrayMean = FrameTracking.mean(gray[offset]);
                     }
                     int inferencesBefore = Detector.inferences;
                     Detector.Result end = FrameTracking.anchor(detector, images[images.length - 1], false);

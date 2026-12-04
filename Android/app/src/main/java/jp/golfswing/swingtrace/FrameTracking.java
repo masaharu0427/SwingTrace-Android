@@ -53,6 +53,13 @@ final class FrameTracking {
         boolean fits(int x, int y) { return x >= PATCH && y >= PATCH && x < width - PATCH && y < height - PATCH; }
     }
 
+    /** Average gray level, for diagnostics. */
+    static int mean(Gray g) {
+        long total = 0;
+        for (byte value : g.pixels) total += value & 255;
+        return g.pixels.length == 0 ? 0 : (int) (total / g.pixels.length);
+    }
+
     /** True when two frames are practically the same picture (mean difference under half a gray level). */
     static boolean sameImage(Gray a, Gray b) {
         if (a == null || b == null || a.width != b.width || a.height != b.height) return false;
