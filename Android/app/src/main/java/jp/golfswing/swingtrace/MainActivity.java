@@ -618,20 +618,30 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private volatile String lastHybridLoading = "不明";
+
     private Analysis analyzeHybrid(Clip input, DetectionCache storage) throws Exception {
         List<Detector.Result> quick;
         try (Detector detector = new Detector(this)) {
             prepareBackground(input, detector, false, true);
             quick = scanHybrid(input, storage, detector);
-            if (traceQuality(input, quick).hasTrace(input.width, input.height)) {
+            Track.Quality quality = traceQuality(input, quick);
+            if (quality.hasTrace(input.width, input.height)) {
                 return new Analysis(recoverImpact(input, detector, quick), false);
             }
+            // No automatic standard re-analysis: it took 8 to 13 minutes and rarely helped.
+            // Say what the scan saw so a failing video can be diagnosed.
+            int found = 0;
+            for (Detector.Result result : quick) if (result.confidence() >= .28f) found++;
+            if (storage != null) storage.clear(true);
+            throw new java.io.IOException(String.format(Locale.JAPAN,
+                    "時短追跡でクラブヘッドの連続した軌道を検出できませんでした。%n"
+                            + "（診断: ヘッド候補のあるコマ %d / %d、軌道上のヘッド %d、広がり %.0fpx、"
+                            + "AI推論 %d回、背景除外 %s・%d件、読み込み %s）",
+                    found, quick.size(), quality.heads(), quality.span(), Detector.inferences,
+                    Detector.backgroundEnabled ? (detector.needsBackground() ? "未設定" : "オン") : "オフ",
+                    Detector.backgroundRejected, lastHybridLoading));
         }
-
-        // No automatic standard re-analysis: it took 8 to 13 minutes and rarely helped.
-        // The user can pick the standard mode explicitly if wanted.
-        if (storage != null) storage.clear(true);
-        throw new java.io.IOException("時短追跡でクラブヘッドの連続した軌道を検出できませんでした。");
     }
 
     private List<Detector.Result> recoverImpact(Clip input, Detector detector, List<Detector.Result> results)
@@ -725,6 +735,7 @@ public final class MainActivity extends Activity {
                     savedAt = now;
                 }
                 String loading = reader.usingBatches() ? "一括読み込み" : "互換読み込み";
+                lastHybridLoading = loading;
                 updateProgress("時短追跡中（" + loading + "）  " + results.size() + " / " + total + " コマ",
                         results.size() * 99 / total);
             }
