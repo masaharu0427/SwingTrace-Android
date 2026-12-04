@@ -12,7 +12,7 @@ final class FrameTracking {
     private static final Detector.Result MISSING = new Detector.Result(List.of(), null);
     static final int TRACKED_LABEL = 3;
 
-    static final String CACHE_KEY = "scan-v6-hybrid-compat";
+    static final String CACHE_KEY = "scan-v5-hybrid-compat";
 
     // Why frame-to-frame tracking succeeds or fails. Counted per analysis on the worker thread.
     static int fillCalls, fillOk, failAnchor, failDistance, failFollow, failMismatch;

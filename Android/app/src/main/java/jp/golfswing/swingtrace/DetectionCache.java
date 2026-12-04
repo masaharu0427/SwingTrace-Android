@@ -31,7 +31,7 @@ final class DetectionCache {
     }
 
     static String scanKey(int size, boolean sequential, boolean adaptive) {
-        return "scan-v3-" + size + (sequential ? "-seq" : "-compat")
+        return "scan-v2-" + size + (sequential ? "-seq" : "-compat")
                 + (adaptive ? "-adaptive" : "-full");
     }
 

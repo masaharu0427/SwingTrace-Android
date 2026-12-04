@@ -45,12 +45,9 @@ final class Detector implements AutoCloseable {
     // Counters for one analysis. The analysis runs on a single worker thread.
     static int inferences;
     static long prepNanos, runNanos;
-    /** Head or shaft-tip candidates dropped because the spot looked as it did in the first frame. */
-    static int backgroundRejected;
 
     static void resetStats() {
         inferences = 0;
-        backgroundRejected = 0;
         prepNanos = 0;
         runNanos = 0;
     }
@@ -113,77 +110,11 @@ final class Detector implements AutoCloseable {
     }
 
     Result detect(Bitmap frame, int mode, boolean adaptive) throws Exception {
-        return withoutBackground(frame, detect(frame, mode, adaptive, false));
+        return detect(frame, mode, adaptive, false);
     }
 
     Result retryStandard(Bitmap frame) throws Exception {
-        return withoutBackground(frame, detect(frame, 640, true, true));
-    }
-
-    // Fixed objects such as power lines, guy wires and poles can look like a head or a shaft,
-    // most often in the sky where the head is small at the top of the swing. They stay exactly
-    // where they were in the first frame; a moving club head does not. In sample videos the
-    // mean gray difference was 2 to 4 for wires and at least 11 for real heads away from address.
-    static final float BACKGROUND_DIFFERENCE = 6f;
-    /** The head rests here at address, so it naturally matches the first frame. */
-    static final float ADDRESS_RADIUS = .08f;
-    private Bitmap background;
-    private Track.Point address;
-    private boolean backgroundChecked;
-
-    boolean needsBackground() { return !backgroundChecked; }
-
-    /** Remembers the clip's first frame. Without a confident head there, the check stays off. */
-    void useBackground(Bitmap first) throws Exception {
-        backgroundChecked = true;
-        Result start = detect(first, 640, true, false);
-        if (start.confidence() < .28f) return;
-        address = start.heads().get(0).center();
-        background = first.copy(Bitmap.Config.ARGB_8888, false);
-    }
-
-    Result withoutBackground(Bitmap frame, Result result) {
-        if (background == null || frame.getWidth() != background.getWidth()
-                || frame.getHeight() != background.getHeight()) return result;
-        List<Hit> heads = null;
-        for (int i = 0; i < result.heads().size(); i++) {
-            Hit hit = result.heads().get(i);
-            if (!unchanged(frame, hit.x(), hit.y())) {
-                if (heads != null) heads.add(hit);
-                continue;
-            }
-            if (heads == null) heads = new ArrayList<>(result.heads().subList(0, i));
-            backgroundRejected++;
-        }
-        Track.Point tip = result.tip();
-        if (tip != null && unchanged(frame, tip.x(), tip.y())) {
-            tip = null;
-            backgroundRejected++;
-        }
-        if (heads == null && tip == result.tip()) return result;
-        return new Result(heads == null ? result.heads() : heads, tip);
-    }
-
-    private boolean unchanged(Bitmap frame, float x, float y) {
-        if (Math.hypot(x - address.x(), y - address.y()) <= ADDRESS_RADIUS) return false;
-        int w = frame.getWidth(), h = frame.getHeight();
-        int radius = Math.max(4, Math.round(12f * Math.max(w, h) / 1280f));
-        int cx = Math.round(x * w), cy = Math.round(y * h);
-        int left = Math.max(0, cx - radius), top = Math.max(0, cy - radius);
-        int right = Math.min(w, cx + radius + 1), bottom = Math.min(h, cy + radius + 1);
-        if (right <= left || bottom <= top) return false;
-        int pw = right - left, ph = bottom - top;
-        int[] now = new int[pw * ph], first = new int[pw * ph];
-        frame.getPixels(now, 0, pw, left, top, pw, ph);
-        background.getPixels(first, 0, pw, left, top, pw, ph);
-        long total = 0;
-        for (int i = 0; i < now.length; i++) total += Math.abs(luma(now[i]) - luma(first[i]));
-        return total / 1000f / now.length < BACKGROUND_DIFFERENCE;
-    }
-
-    /** Gray level times 1000 (BT.601 weights). */
-    private static int luma(int color) {
-        return 299 * Color.red(color) + 587 * Color.green(color) + 114 * Color.blue(color);
+        return detect(frame, 640, true, true);
     }
 
     Result detectNearAddress(Bitmap frame, Track.Point address) throws Exception {
@@ -191,7 +122,7 @@ final class Detector implements AutoCloseable {
         int cw = Math.max(1, Math.round(.48f * w)), ch = Math.max(1, Math.round(.36f * h));
         int x = Math.max(0, Math.min(w - cw, Math.round(address.x() * w) - cw / 2));
         int y = Math.max(0, Math.min(h - ch, Math.round(address.y() * h) - ch / 2));
-        return withoutBackground(frame, infer(frame, 640, new Rect(x, y, x + cw, y + ch)));
+        return infer(frame, 640, new Rect(x, y, x + cw, y + ch));
     }
 
     private Result detect(Bitmap frame, int mode, boolean adaptive, boolean alreadyScannedQuickly) throws Exception {
@@ -396,8 +327,5 @@ final class Detector implements AutoCloseable {
         return Math.hypot((a.x() - b.x()) * w, (a.y() - b.y()) * h);
     }
 
-    @Override public void close() throws Exception {
-        if (background != null) background.recycle();
-        session.close();
-    }
+    @Override public void close() throws Exception { session.close(); }
 }
