@@ -13,8 +13,6 @@ import ai.onnxruntime.OrtSession;
 import ai.onnxruntime.providers.NNAPIFlags;
 import java.util.EnumSet;
 import java.io.File;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -32,7 +30,10 @@ final class Detector implements AutoCloseable {
     private OrtSession session;
     private final File modelFile;
     private final String input;
-    private FloatBuffer tensor;
+    // Model input as a plain array; ONNX Runtime copies it into its own memory for each run.
+    // (A reused direct buffer was read directly by the runtime; some analyses got impossible outputs.)
+    private float[] tensor = new float[0];
+    private int tensorLength;
     private int[] pixels = new int[0];
     private Paint filter;
 
@@ -55,7 +56,7 @@ final class Detector implements AutoCloseable {
     private boolean recordOutput;
 
     static void resetStats() {
-        sessionRebuilds = selfChecks = 0;
+        sessionRebuilds = selfChecks = impossibleOutputs = 0;
         selfCheck = "-";
         if (firstInput != null) firstInput.recycle();
         firstInput = null;
@@ -328,10 +329,49 @@ final class Detector implements AutoCloseable {
         return rows;
     }
 
+    static int impossibleOutputs;
+
+    /**
+     * Scores no real frame produces: NaN, or every class pinned at 1.00, or the head and shaft
+     * at 0.00 while hands sit at 1.00. Seen on the phone in analyses that then drew nonsense.
+     */
+    static boolean impossible(float[][] rows) {
+        if (rows.length != 7) return true;
+        float shaft = 0, head = 0, hand = 0;
+        for (int i = 0; i < rows[0].length; i++) {
+            float a = rows[4][i], b = rows[5][i], c = rows[6][i];
+            if (Float.isNaN(a) || Float.isNaN(b) || Float.isNaN(c)) return true;
+            shaft = Math.max(shaft, a);
+            head = Math.max(head, b);
+            hand = Math.max(hand, c);
+        }
+        boolean pinned = shaft >= .999f && head >= .999f && hand >= .999f;
+        boolean handsOnly = hand >= .999f && head <= .001f && shaft <= .001f;
+        return pinned || handsOnly;
+    }
+
+    /** Rebuilds both sessions and recomputes; stops the analysis if the output is still impossible. */
+    private float[][] recover(int modelWidth, int modelHeight) throws Exception {
+        impossibleOutputs++;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            session.close();
+            session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            if (reference != null) reference.close();
+            reference = null;
+            sessionRebuilds++;
+            float[][] rows = runRaw(session, modelWidth, modelHeight);
+            if (!impossible(rows)) {
+                selfCheck = "AIの出力異常を検出し作り直して正常化";
+                return rows;
+            }
+        }
+        throw new java.io.IOException("AIが正しく計算できない状態です（ありえない出力を検出）。"
+                + "アプリを完全に終了してから、もう一度解析してください。");
+    }
+
     private float[][] runRaw(OrtSession runner, int modelWidth, int modelHeight) throws Exception {
-        tensor.position(0);
-        tensor.limit(modelWidth * modelHeight * 3);
-        try (var value = OnnxTensor.createTensor(env, tensor, new long[]{1, 3, modelHeight, modelWidth});
+        try (var value = OnnxTensor.createTensor(env, FloatBuffer.wrap(tensor, 0, tensorLength),
+                new long[]{1, 3, modelHeight, modelWidth});
              var output = runner.run(java.util.Collections.singletonMap(input, value))) {
             return ((float[][][]) output.get(0).getValue())[0];
         }
@@ -383,17 +423,14 @@ final class Detector implements AutoCloseable {
     Result inferPixels(int[] rgbPixels, int modelWidth, int modelHeight, float scale, int px, int py,
                        int cropLeft, int cropTop, int frameWidth, int frameHeight) throws Exception {
         int plane = modelWidth * modelHeight;
-        if (tensor == null || tensor.capacity() < plane * 3) {
-            tensor = ByteBuffer.allocateDirect(plane * 3 * Float.BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
-        }
-        tensor.clear();
+        if (tensor.length < plane * 3) tensor = new float[plane * 3];
+        tensorLength = plane * 3;
         for (int i = 0; i < plane; i++) {
             int rgb = rgbPixels[i];
-            tensor.put(i, ((rgb >>> 16) & 0xff) / 255f);
-            tensor.put(i + plane, ((rgb >>> 8) & 0xff) / 255f);
-            tensor.put(i + 2 * plane, (rgb & 0xff) / 255f);
+            tensor[i] = ((rgb >>> 16) & 0xff) / 255f;
+            tensor[i + plane] = ((rgb >>> 8) & 0xff) / 255f;
+            tensor[i + 2 * plane] = (rgb & 0xff) / 255f;
         }
-        tensor.limit(plane * 3);
         try {
             return runModel(modelWidth, modelHeight, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
         } catch (Exception failure) {
@@ -415,6 +452,7 @@ final class Detector implements AutoCloseable {
                             int cropLeft, int cropTop, int frameWidth, int frameHeight) throws Exception {
         {
             float[][] rows = checked(runRaw(session, modelWidth, modelHeight), modelWidth, modelHeight);
+            if (impossible(rows)) rows = recover(modelWidth, modelHeight);
             if (recordOutput && rows.length == 7) {
                 recordOutput = false;
                 firstShaft = firstHead = firstHand = 0;
