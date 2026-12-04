@@ -625,7 +625,8 @@ public final class MainActivity extends Activity {
 
     /** One line telling what the model saw first; separates a reader problem from a model problem. */
     private static String inputCheck(String saved) {
-        return String.format(Locale.JAPAN, "AI入力の確認: 1回目 %s / 最高スコア ヘッド%.2f・シャフト%.2f・手%.2f / 元のコマ %s%s",
+        return String.format(Locale.JAPAN, "AIの自己チェック %d回: %s%nAI入力の確認: 1回目 %s / 最高スコア ヘッド%.2f・シャフト%.2f・手%.2f / 元のコマ %s%s",
+                Detector.selfChecks, Detector.selfCheck,
                 Detector.firstInputColor, Detector.firstHead, Detector.firstShaft, Detector.firstHand,
                 BatchedFrames.firstRaw == null ? "-" : BatchedFrames.firstRaw, saved);
     }

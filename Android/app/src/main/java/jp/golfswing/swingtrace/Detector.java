@@ -55,6 +55,8 @@ final class Detector implements AutoCloseable {
     private boolean recordOutput;
 
     static void resetStats() {
+        sessionRebuilds = selfChecks = 0;
+        selfCheck = "-";
         if (firstInput != null) firstInput.recycle();
         firstInput = null;
         firstInputColor = "-";
@@ -106,14 +108,7 @@ final class Detector implements AutoCloseable {
                 backend = "CPU（高速回路は使えませんでした）";
             }
         }
-        if (created == null) {
-            try (var options = new OrtSession.SessionOptions()) {
-                options.setIntraOpNumThreads(THREADS);
-                options.setInterOpNumThreads(1);
-                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                created = env.createSession(model.toString(), options);
-            }
-        }
+        if (created == null) created = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.ALL_OPT);
         session = created;
         input = session.getInputNames().iterator().next();
     }
@@ -262,6 +257,86 @@ final class Detector implements AutoCloseable {
                 <= .042 * Math.hypot(width, height);
     }
 
+    private OrtSession cpuSession(int threads, OrtSession.SessionOptions.OptLevel level) throws Exception {
+        try (var options = new OrtSession.SessionOptions()) {
+            options.setIntraOpNumThreads(threads);
+            options.setInterOpNumThreads(1);
+            options.setOptimizationLevel(level);
+            return env.createSession(modelFile.toString(), options);
+        }
+    }
+
+    // Self-check. On one phone the multi-threaded CPU session sometimes started broken and returned
+    // nonsense for a whole analysis (head 0.00, shaft 0.00, hand exactly 1.00 on a normal frame).
+    // A single-threaded session with basic optimizations is slow but dependable, so it checks the
+    // fast session on the first inference and then every CHECK_EVERY inferences.
+    static final int CHECK_EVERY = 25;
+    static int sessionRebuilds, selfChecks;
+    static String selfCheck = "-";
+    private OrtSession reference;
+    private int sinceCheck = CHECK_EVERY;
+
+    private OrtSession referenceSession() throws Exception {
+        if (reference == null) reference = cpuSession(1, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+        return reference;
+    }
+
+    /** Same scores within .03 everywhere, and no NaN. Healthy sessions differ by about 1e-5. */
+    private static boolean agrees(float[][] a, float[][] b) {
+        if (a.length != b.length || a[0].length != b[0].length) return false;
+        for (int row = 4; row < 7; row++) {
+            for (int i = 0; i < a[row].length; i++) {
+                float x = a[row][i], y = b[row][i];
+                if (Float.isNaN(x) || Float.isNaN(y) || Math.abs(x - y) > .03f) return false;
+            }
+        }
+        return true;
+    }
+
+    private float[][] checked(float[][] rows, int modelWidth, int modelHeight) throws Exception {
+        if (++sinceCheck < CHECK_EVERY) return rows;
+        sinceCheck = 0;
+        selfChecks++;
+        float[][] expected = runRaw(referenceSession(), modelWidth, modelHeight);
+        if (agrees(rows, expected)) {
+            if ("-".equals(selfCheck)) selfCheck = "正常";
+            return rows;
+        }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            session.close();
+            session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            sessionRebuilds++;
+            rows = runRaw(session, modelWidth, modelHeight);
+            if (agrees(rows, expected)) {
+                selfCheck = "異常を検出し作り直して正常化（" + sessionRebuilds + "回）";
+                return rows;
+            }
+        }
+        // Rebuilding did not help: run this analysis on the dependable session.
+        session.close();
+        session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+        rows = runRaw(session, modelWidth, modelHeight);
+        if (!agrees(rows, expected)) {
+            session.close();
+            session = cpuSession(1, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
+            rows = expected;
+            selfCheck = "異常が続くため1スレッドの安全な設定に切替（遅くなります）";
+        } else {
+            selfCheck = "異常が続くため最適化を控えめな設定に切替";
+        }
+        sinceCheck = 0;
+        return rows;
+    }
+
+    private float[][] runRaw(OrtSession runner, int modelWidth, int modelHeight) throws Exception {
+        tensor.position(0);
+        tensor.limit(modelWidth * modelHeight * 3);
+        try (var value = OnnxTensor.createTensor(env, tensor, new long[]{1, 3, modelHeight, modelWidth});
+             var output = runner.run(java.util.Collections.singletonMap(input, value))) {
+            return ((float[][][]) output.get(0).getValue())[0];
+        }
+    }
+
     private Result infer(Bitmap frame, int side, Rect source) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         long started = System.nanoTime();
@@ -338,9 +413,8 @@ final class Detector implements AutoCloseable {
 
     private Result runModel(int modelWidth, int modelHeight, float scale, int px, int py,
                             int cropLeft, int cropTop, int frameWidth, int frameHeight) throws Exception {
-        try (var value = OnnxTensor.createTensor(env, tensor, new long[]{1, 3, modelHeight, modelWidth});
-             var output = session.run(java.util.Collections.singletonMap(input, value))) {
-            float[][] rows = ((float[][][]) output.get(0).getValue())[0];
+        {
+            float[][] rows = checked(runRaw(session, modelWidth, modelHeight), modelWidth, modelHeight);
             if (recordOutput && rows.length == 7) {
                 recordOutput = false;
                 firstShaft = firstHead = firstHand = 0;
@@ -430,6 +504,7 @@ final class Detector implements AutoCloseable {
 
     @Override public void close() throws Exception {
         if (background != null) background.recycle();
+        if (reference != null) reference.close();
         session.close();
     }
 }
