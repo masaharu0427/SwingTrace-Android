@@ -33,6 +33,34 @@ final class ManualCurveTest {
         if (cut[14] != null || cut[11] == null || cut[17] == null) throw new AssertionError("exclusion must split the curve");
         System.out.println("Manual curve through taps: OK");
         smoothing();
+        joinsAiLine();
+    }
+
+    /** A tap a few frames after the end of the AI line is joined to it, keeping its direction. */
+    static void joinsAiLine() {
+        ManualCurve.smoothing = 0;
+        int count = 40;
+        Track.Sample[] ai = new Track.Sample[count];
+        for (int i = 0; i < count; i++) {
+            ai[i] = i <= 20 ? new Track.Sample(new Track.Point(.2f + .01f * i, .8f - .02f * i), Track.Kind.HEAD, false)
+                    : new Track.Sample(null, Track.Kind.MISSING, true);
+        }
+        var taps = new HashMap<Integer, Track.Point>();
+        taps.put(26, new Track.Point(.47f, .27f));
+        taps.put(29, new Track.Point(.50f, .20f));
+        var none = new HashSet<Integer>();
+        Track.Point[] curve = ManualCurve.curve(count, taps, none, 30, ai);
+        for (int i = 18; i <= 29; i++) if (curve[i] == null) throw new AssertionError("not joined at " + i);
+        if (curve[20].distance(ai[20].point()) > 1e-6f) throw new AssertionError("must start on the AI line end");
+        if (curve[17] != null || curve[30] != null) throw new AssertionError("joined too far");
+        // Far from the AI line (more than 0.5 s): no join.
+        var far = new HashMap<Integer, Track.Point>();
+        far.put(37, new Track.Point(.6f, .1f));
+        far.put(39, new Track.Point(.62f, .08f));
+        Track.Point[] alone = ManualCurve.curve(count, far, none, 30, ai);
+        if (alone[30] != null || alone[20] != null) throw new AssertionError("far taps must not join the AI line");
+        ManualCurve.smoothing = 2;
+        System.out.println("Manual taps join the AI line end: OK");
     }
 
     /** Taps a few pixels off a true arc: smoothing must bring the line closer to the arc. */

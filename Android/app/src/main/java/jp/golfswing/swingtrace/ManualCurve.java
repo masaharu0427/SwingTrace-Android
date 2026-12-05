@@ -30,7 +30,13 @@ final class ManualCurve {
     /** Replaces samples between joined manual points with points on the curve. */
     static Track.Sample[] fill(Track.Sample[] samples, Map<Integer, Track.Point> manual,
                                Set<Integer> excluded, double fps) {
-        Track.Point[] curve = curve(samples.length, manual, excluded, fps);
+        return fill(samples, null, manual, excluded, fps);
+    }
+
+    /** As above; ai, when given, lets the ends of each group of taps join the AI line. */
+    static Track.Sample[] fill(Track.Sample[] samples, Track.Sample[] ai, Map<Integer, Track.Point> manual,
+                               Set<Integer> excluded, double fps) {
+        Track.Point[] curve = curve(samples.length, manual, excluded, fps, ai);
         Track.Sample[] result = samples.clone();
         for (int i = 0; i < result.length; i++) {
             if (curve[i] == null || manual.containsKey(i)) continue;
@@ -40,14 +46,20 @@ final class ManualCurve {
     }
 
     static Track.Point[] curve(int count, Map<Integer, Track.Point> manual, Set<Integer> excluded, double fps) {
+        return curve(count, manual, excluded, fps, null);
+    }
+
+    static Track.Point[] curve(int count, Map<Integer, Track.Point> manual, Set<Integer> excluded, double fps,
+                               Track.Sample[] ai) {
         Track.Point[] out = new Track.Point[count];
         var keys = new TreeMap<Integer, Track.Point>();
         for (var entry : manual.entrySet()) {
             int frame = entry.getKey();
             if (frame >= 0 && frame < count && entry.getValue() != null) keys.put(frame, entry.getValue());
         }
-        Integer[] frames = keys.keySet().toArray(new Integer[0]);
         int gap = maxGap(fps);
+        if (ai != null && ai.length == count) joinAi(keys, ai, excluded, gap);
+        Integer[] frames = keys.keySet().toArray(new Integer[0]);
         for (int k = 0; k + 1 < frames.length; k++) {
             int a = frames[k], b = frames[k + 1];
             if (!joined(a, b, gap, excluded)) continue;
@@ -121,6 +133,41 @@ final class ManualCurve {
             z[i] = sum / a[i][band];
         }
         return z;
+    }
+
+    /**
+     * Joins each group of taps to the AI line: the nearest confident AI head within the gap
+     * before the first tap and after the last tap is added as an extra point, together with
+     * the AI point two frames further out so the joint keeps the AI line's direction.
+     */
+    static void joinAi(TreeMap<Integer, Track.Point> keys, Track.Sample[] ai, Set<Integer> excluded, int gap) {
+        if (keys.isEmpty()) return;
+        var added = new TreeMap<Integer, Track.Point>();
+        Integer[] taps = keys.keySet().toArray(new Integer[0]);
+        for (int k = 0; k < taps.length; k++) {
+            boolean groupStart = k == 0 || !joined(taps[k - 1], taps[k], gap, excluded);
+            boolean groupEnd = k + 1 == taps.length || !joined(taps[k], taps[k + 1], gap, excluded);
+            if (groupStart) anchor(added, keys, ai, excluded, gap, taps[k], -1);
+            if (groupEnd) anchor(added, keys, ai, excluded, gap, taps[k], 1);
+        }
+        for (var entry : added.entrySet()) keys.putIfAbsent(entry.getKey(), entry.getValue());
+    }
+
+    private static void anchor(TreeMap<Integer, Track.Point> added, TreeMap<Integer, Track.Point> keys,
+                               Track.Sample[] ai, Set<Integer> excluded, int gap, int tap, int step) {
+        for (int j = tap + step, n = 1; n <= gap && j >= 0 && j < ai.length; j += step, n++) {
+            if (excluded.contains(j) || keys.containsKey(j)) return;
+            if (!confident(ai[j])) continue;
+            added.put(j, ai[j].point());
+            int outer = j + 2 * step;
+            if (outer >= 0 && outer < ai.length && !excluded.contains(outer) && !keys.containsKey(outer)
+                    && !excluded.contains(j + step) && confident(ai[outer])) added.put(outer, ai[outer].point());
+            return;
+        }
+    }
+
+    private static boolean confident(Track.Sample sample) {
+        return sample != null && sample.point() != null && sample.kind() == Track.Kind.HEAD && !sample.review();
     }
 
     private static boolean joined(int a, int b, int gap, Set<Integer> excluded) {

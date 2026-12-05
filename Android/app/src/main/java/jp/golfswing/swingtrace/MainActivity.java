@@ -64,6 +64,8 @@ public final class MainActivity extends Activity {
     private DetectionCache cache;
     private List<Detector.Result> detections;
     private Track.Sample[] samples;
+    /** AI result with manual taps, before the taps are joined into curves. */
+    private Track.Sample[] estimated;
     private Track.Drawing drawing;
     private Track.Shaft shaft;
     private final ShaftPlacement shaftPlacement = new ShaftPlacement();
@@ -306,16 +308,19 @@ public final class MainActivity extends Activity {
             if (frameView != null) frameView.zoomChanged();
         }), 4);
         playButton = button("▶ 再生", false, this::togglePlayback);
-        actions(content, playButton, button("速さ  " + PLAY_LABELS[playSpeed], false, () -> {
+        Button speedButton = button("速さ  " + PLAY_LABELS[playSpeed], false, null);
+        speedButton.setOnClickListener(v -> {
             playSpeed = (playSpeed + 1) % PLAY_RATES.length;
-            showEditor();
-        }));
+            speedButton.setText("速さ  " + PLAY_LABELS[playSpeed]);
+        });
+        actions(content, playButton, speedButton);
         actions(content, button("◀ 1コマ", false, () -> { stopPlayback(); showFrame(frame - 1); }),
                 button("1コマ ▶", false, () -> { stopPlayback(); showFrame(frame + 1); }));
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
         TextView hint = label("再生・コマ送りで確認し、一時停止中にヘッドをタップ。2本指で拡大・縮小。0.5秒以内に打った点どうしは、AIを使わず点を通る曲線でつなぎます。", 13, MUTED);
         add(content, hint, 5);
+        buildPointEditor(content);
         actions(content, button("このコマを除外", false, () -> {
             corrections.remove(frame);
             excluded.add(frame);
@@ -485,6 +490,77 @@ public final class MainActivity extends Activity {
                     dialog.dismiss();
                     showEditor();
                 }).setNegativeButton("閉じる", null).show();
+    }
+
+    // Point editing: all manual taps are shown on the preview together with the whole line, and
+    // each can be dragged like an anchor in a drawing program.
+    private boolean editingPoints;
+    private int selectedPoint = -1;
+    private Button editPointsButton;
+    private LinearLayout pointPanel;
+
+    private void buildPointEditor(LinearLayout content) {
+        editPointsButton = button("", false, () -> setEditingPoints(!editingPoints));
+        add(content, editPointsButton, 5);
+        pointPanel = column(0);
+        pointPanel.addView(label("点をドラッグして位置を調整。点をタップするとそのコマへ移動して選択。"
+                + "編集中はタップで新しい点は打てません。", 13, MUTED));
+        actions(pointPanel, button("◀ 前の点", false, () -> stepPoint(-1)),
+                button("次の点 ▶", false, () -> stepPoint(1)));
+        actions(pointPanel, button("選んだ点を削除", false, this::deleteSelectedPoint),
+                button("すべての点を消す", false, this::deleteAllPoints));
+        add(content, pointPanel, 4);
+        setEditingPoints(editingPoints);
+    }
+
+    private void setEditingPoints(boolean on) {
+        stopPlayback();
+        editingPoints = on;
+        if (!on) selectedPoint = -1;
+        if (editPointsButton != null) editPointsButton.setText(on ? "点の編集を終える"
+                : "打った点をまとめて表示・調整（" + corrections.size() + "点）");
+        if (pointPanel != null) pointPanel.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (frameView != null) frameView.invalidate();
+    }
+
+    private void selectPoint(int pointFrame) {
+        selectedPoint = pointFrame;
+        showFrame(pointFrame);
+        if (frameView != null) frameView.invalidate();
+    }
+
+    private void stepPoint(int step) {
+        if (corrections.isEmpty()) { status.setText("打った点がありません。"); return; }
+        var frames = new java.util.TreeSet<>(corrections.keySet());
+        int from = selectedPoint >= 0 ? selectedPoint : frame;
+        Integer target = step > 0 ? frames.higher(from) : frames.lower(from);
+        if (target == null) target = step > 0 ? frames.first() : frames.last();
+        selectPoint(target);
+    }
+
+    private void deleteSelectedPoint() {
+        if (selectedPoint < 0 || !corrections.containsKey(selectedPoint)) {
+            status.setText("点をタップして選んでから削除してください。");
+            return;
+        }
+        corrections.remove(selectedPoint);
+        selectedPoint = -1;
+        pointsChanged();
+    }
+
+    private void deleteAllPoints() {
+        if (corrections.isEmpty()) return;
+        new AlertDialog.Builder(this).setMessage("打った点 " + corrections.size() + " 点をすべて消しますか？")
+                .setNegativeButton("戻る", null).setPositiveButton("消す", (d, w) -> {
+                    corrections.clear();
+                    selectedPoint = -1;
+                    pointsChanged();
+                }).show();
+    }
+
+    private void pointsChanged() {
+        refreshCorrections();
+        if (editPointsButton != null && !editingPoints) setEditingPoints(false);
     }
 
     /** Opens the frame editor without AI: every head position comes from the user's taps. */
@@ -845,8 +921,8 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshCorrections() {
-        samples = ManualCurve.fill(Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height),
-                corrections, excluded, clip.fps);
+        estimated = Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height);
+        samples = ManualCurve.fill(estimated, estimated, corrections, excluded, clip.fps);
         updateDrawing();
         refreshReview();
     }
@@ -858,9 +934,9 @@ public final class MainActivity extends Activity {
         Track.Sample[] displayed = Track.completeDownswing(samples, timing, split, end, clip.fps, clip.width, clip.height);
         displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
         // Between manual taps close in time, draw the curve through the taps instead of the AI result.
-        displayed = ManualCurve.fill(displayed, corrections, excluded, clip.fps);
+        displayed = ManualCurve.fill(displayed, estimated, corrections, excluded, clip.fps);
         boolean[] breaks = Track.segmentBreaks(displayed, clip.fps, clip.width, clip.height);
-        Track.Point[] manualCurve = ManualCurve.curve(displayed.length, corrections, excluded, clip.fps);
+        Track.Point[] manualCurve = ManualCurve.curve(displayed.length, corrections, excluded, clip.fps, estimated);
         for (int i = 1; i < breaks.length; i++) {
             if (manualCurve[i - 1] != null && manualCurve[i] != null) breaks[i] = false;
         }
@@ -1002,6 +1078,7 @@ public final class MainActivity extends Activity {
             excluded.remove(frame);
             corrections.put(frame, point);
             refreshCorrections();
+            if (!editingPoints) setEditingPoints(false);
         }
         refreshReview();
     }
@@ -1353,7 +1430,7 @@ public final class MainActivity extends Activity {
         private Track.Point shaftAnchor;
         private final ScaleGestureDetector pinch;
         private final int touchSlop;
-        private boolean multiTouch, dragged, shaftGesture;
+        private boolean multiTouch, dragged, shaftGesture, pointGesture;
         private float downX, downY, previousX, previousY, scaleFocusX, scaleFocusY;
 
         FrameView() {
@@ -1419,6 +1496,11 @@ public final class MainActivity extends Activity {
                 lastDrawing = drawing;
             }
             Track.Shaft adjusted = shaftPlacement.draft();
+            if (editingPoints) {
+                renderer.draw(canvas, rect, drawing.samples().length - 1, shaft);
+                drawPoints(canvas);
+                return;
+            }
             renderer.draw(canvas, rect, bitmapIndex, adjusted == null ? shaft : adjusted);
             if (adjusted != null && bitmapIndex == adjusted.start()) {
                 markShaftPoint(canvas, adjusted.first(), 0xff52e3ff);
@@ -1431,6 +1513,74 @@ public final class MainActivity extends Activity {
             if (shaftPlacement.active() && bitmapIndex == frame) {
                 Track.Point first = shaftPlacement.first();
                 if (first != null) markShaftPoint(canvas, first, 0xff52e3ff);
+            }
+        }
+
+        private void drawPoints(Canvas canvas) {
+            for (var entry : corrections.entrySet()) {
+                int key = entry.getKey();
+                Track.Point point = entry.getValue();
+                float x = rect.left + point.x() * rect.width(), y = rect.top + point.y() * rect.height();
+                boolean selected = key == selectedPoint, here = key == bitmapIndex;
+                float radius = dp(selected ? 10 : 7);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(Color.BLACK);
+                canvas.drawCircle(x, y, radius + dp(2), paint);
+                paint.setColor(selected ? ACCENT : here ? 0xff52e3ff : Color.WHITE);
+                canvas.drawCircle(x, y, radius, paint);
+                if (!selected) {
+                    paint.setColor(Color.BLACK);
+                    canvas.drawCircle(x, y, radius * .45f, paint);
+                }
+            }
+        }
+
+        private int nearestPoint(float x, float y) {
+            int best = -1;
+            double bestDistance = dp(26);
+            for (var entry : corrections.entrySet()) {
+                double distance = pixelDistance(x, y, entry.getValue());
+                if (distance <= bestDistance) { best = entry.getKey(); bestDistance = distance; }
+            }
+            return best;
+        }
+
+        private int draggingPoint = -1;
+        private Track.Point dragOrigin;
+
+        private boolean editPointTouch(MotionEvent event) {
+            float x = event.getX(), y = event.getY();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    draggingPoint = nearestPoint(x, y);
+                    if (draggingPoint < 0) return false;
+                    dragOrigin = corrections.get(draggingPoint);
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    if (draggingPoint < 0) return false;
+                    if (Math.hypot(x - downX, y - downY) > touchSlop) dragged = true;
+                    if (dragged && rect.width() > 0) {
+                        corrections.put(draggingPoint, new Track.Point(
+                                dragOrigin.x() + (x - downX) / rect.width(),
+                                dragOrigin.y() + (y - downY) / rect.height()).clip());
+                        selectedPoint = draggingPoint;
+                        refreshCorrections();
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (draggingPoint < 0) return false;
+                    int released = draggingPoint;
+                    draggingPoint = -1;
+                    if (event.getActionMasked() == MotionEvent.ACTION_UP && !dragged) {
+                        performClick();
+                        selectPoint(released);
+                    } else saveSession();
+                    return true;
+                }
+                default -> { return draggingPoint >= 0; }
             }
         }
 
@@ -1460,9 +1610,15 @@ public final class MainActivity extends Activity {
                 downY = previousY = y;
                 if (previewZoom.enlarged()) getParent().requestDisallowInterceptTouchEvent(true);
                 if (shaftPlacement.active() || shaftPlacement.adjusting()) shaftGesture = adjustShaftTouch(event);
+                else if (editingPoints) pointGesture = editPointTouch(event);
             } else if (event.getPointerCount() > 1 && !multiTouch) {
                 multiTouch = true;
                 getParent().requestDisallowInterceptTouchEvent(true);
+                if (pointGesture) {
+                    draggingPoint = -1;
+                    pointGesture = false;
+                    saveSession();
+                }
                 if (shaftGesture) {
                     shaftPlacement.endDrag(shaft, false);
                     draggingShaft = placingShaft = shaftGesture = false;
@@ -1472,6 +1628,10 @@ public final class MainActivity extends Activity {
             pinch.onTouchEvent(event);
             if (multiTouch) return true;
             if (shaftGesture && action != MotionEvent.ACTION_DOWN) return adjustShaftTouch(event);
+            if (pointGesture) {
+                if (action != MotionEvent.ACTION_DOWN) editPointTouch(event);
+                return true;
+            }
             if (action == MotionEvent.ACTION_MOVE) {
                 if (Math.hypot(x - downX, y - downY) > touchSlop) dragged = true;
                 if (dragged && previewZoom.enlarged()) {
@@ -1481,7 +1641,7 @@ public final class MainActivity extends Activity {
                 previousX = x;
                 previousY = y;
             } else if (action == MotionEvent.ACTION_UP && !dragged && bitmapIndex == frame && rect.contains(x, y)
-                    && !shaftPlacement.active() && !shaftPlacement.adjusting()) {
+                    && !shaftPlacement.active() && !shaftPlacement.adjusting() && !editingPoints) {
                 performClick();
                 onFramePoint(previewZoom.bounds().imagePoint(x, y));
             }
