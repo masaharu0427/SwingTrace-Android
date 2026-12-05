@@ -290,10 +290,14 @@ public final class MainActivity extends Activity {
             brush.setText("太さ  " + AidMask.BRUSH_LABELS[aidBrush]);
         });
         actions(aidPanel, brush, button("1本戻す", false, () -> {
-            if (!aidMask.strokes.isEmpty()) aidMask.strokes.remove(aidMask.strokes.size() - 1);
+            if (aidMask.strokes.isEmpty()) return;
+            remember();
+            aidMask.strokes.remove(aidMask.strokes.size() - 1);
             aidChanged();
         }));
         actions(aidPanel, button("すべて消す", false, () -> {
+            if (aidMask.strokes.isEmpty()) return;
+            remember();
             aidMask.strokes.clear();
             aidChanged();
         }), button("完了", true, () -> setPaintingAid(false)));
@@ -318,6 +322,62 @@ public final class MainActivity extends Activity {
     private void aidChanged() {
         if (samples != null) refreshCorrections();
         if (frameView != null) frameView.invalidate();
+    }
+
+    // Tapping the frame changes the head only while this is on, so a stray touch does nothing.
+    private boolean tapEditing;
+    private Button tapEditButton;
+
+    private void setTapEditing(boolean on) {
+        tapEditing = on;
+        if (tapEditButton != null) tapEditButton.setText(on
+                ? "タップでヘッドを修正：オン（押すとオフ）" : "タップでヘッドを修正：オフ");
+    }
+
+    // Undo / redo of taps, exclusions, colour switch / draw end and the painted aid area.
+    private record Edit(java.util.Map<Integer, Track.Point> corrections, java.util.Set<Integer> excluded,
+                        int split, int end, String aid) {}
+    private final java.util.ArrayDeque<Edit> undoStack = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<Edit> redoStack = new java.util.ArrayDeque<>();
+    private Button undoButton, redoButton;
+
+    private Edit snapshot() {
+        return new Edit(new java.util.HashMap<>(corrections), new java.util.HashSet<>(excluded),
+                splitOverride, endOverride, aidMask.encode());
+    }
+
+    /** Call before every change that should be undoable. */
+    private void remember() {
+        undoStack.push(snapshot());
+        while (undoStack.size() > 100) undoStack.removeLast();
+        redoStack.clear();
+        refreshUndo();
+    }
+
+    private void undo(boolean back) {
+        var from = back ? undoStack : redoStack;
+        var to = back ? redoStack : undoStack;
+        if (from.isEmpty()) return;
+        to.push(snapshot());
+        Edit edit = from.pop();
+        corrections.clear();
+        corrections.putAll(edit.corrections());
+        excluded.clear();
+        excluded.addAll(edit.excluded());
+        splitOverride = edit.split();
+        endOverride = edit.end();
+        aidMask = AidMask.decode(edit.aid());
+        if (!paintingAid) getPreferences(MODE_PRIVATE).edit().putString(PREF_AID, aidMask.encode()).apply();
+        refreshCorrections();
+        refreshRangeLimit();
+        setPaintingAid(paintingAid);
+        status.setText(back ? "1つ前の状態に戻しました。" : "やり直しました。");
+        refreshUndo();
+    }
+
+    private void refreshUndo() {
+        if (undoButton != null) { undoButton.setEnabled(!undoStack.isEmpty()); undoButton.setAlpha(undoStack.isEmpty() ? .4f : 1); }
+        if (redoButton != null) { redoButton.setEnabled(!redoStack.isEmpty()); redoButton.setAlpha(redoStack.isEmpty() ? .4f : 1); }
     }
 
     private void buildReview(LinearLayout content) {
@@ -358,15 +418,24 @@ public final class MainActivity extends Activity {
         }), 4);
         actions(content, button("◀ 1コマ", false, () -> showFrame(frame - 1)),
                 button("1コマ ▶", false, () -> showFrame(frame + 1)));
+        undoButton = button("↶ 元に戻す", false, () -> undo(true));
+        redoButton = button("↷ やり直す", false, () -> undo(false));
+        actions(content, undoButton, redoButton);
+        refreshUndo();
+        tapEditButton = button("", false, () -> setTapEditing(!tapEditing));
+        add(content, tapEditButton, 5);
+        setTapEditing(tapEditing);
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正。ヘッドが手元などに隠れて線が飛ぶコマは「このコマを除外」すると、前後からなめらかにつなぎます。", 13, MUTED);
+        TextView hint = label("2本指で拡大・縮小。ヘッドの位置は「タップでヘッドを修正」をオンにしたときだけタップで直せます。間違えたら「元に戻す」。ヘッドが手元などに隠れて線が飛ぶコマは「このコマを除外」すると、前後からなめらかにつなぎます。", 13, MUTED);
         add(content, hint, 5);
         actions(content, button("このコマを除外", false, () -> {
+            remember();
             corrections.remove(frame);
             excluded.add(frame);
             refreshCorrections();
         }), button("このコマの修正を戻す", false, () -> {
+            remember();
             corrections.remove(frame);
             excluded.remove(frame);
             refreshCorrections();
@@ -463,6 +532,8 @@ public final class MainActivity extends Activity {
         shaftPlacement.reset();
         splitOverride = -1;
         endOverride = -1;
+        undoStack.clear();
+        redoStack.clear();
         corrections.clear();
         excluded.clear();
         frame = 0;
@@ -555,6 +626,8 @@ public final class MainActivity extends Activity {
             return analysis;
         }, found -> {
             detections = found.results;
+            undoStack.clear();
+            redoStack.clear();
             corrections.clear();
             excluded.clear();
             splitOverride = -1;
@@ -973,6 +1046,11 @@ public final class MainActivity extends Activity {
                 shaftPlacement.adjust(placed);
             }
         } else {
+            if (!tapEditing) {
+                status.setText("ヘッドの位置を直すときは「タップでヘッドを修正：オフ」を押してオンにしてください。");
+                return;
+            }
+            remember();
             excluded.remove(frame);
             corrections.put(frame, point);
             refreshCorrections();
@@ -1035,9 +1113,9 @@ public final class MainActivity extends Activity {
                 "切り替え前の色", "切り替え後の色", "線の太さ"};
         new AlertDialog.Builder(this).setTitle("軌道の設定").setItems(settings, (dialog, choice) -> {
             switch (choice) {
-                case 0 -> splitOverride = frame;
-                case 1 -> endOverride = frame;
-                case 2 -> { splitOverride = -1; endOverride = -1; }
+                case 0 -> { remember(); splitOverride = frame; }
+                case 1 -> { remember(); endOverride = frame; }
+                case 2 -> { remember(); splitOverride = -1; endOverride = -1; }
                 case 3, 4 -> chooseColor(choice == 3);
                 case 5 -> chooseWidth();
                 default -> throw new IllegalStateException();
@@ -1429,6 +1507,7 @@ public final class MainActivity extends Activity {
                 case MotionEvent.ACTION_DOWN -> {
                     aidStroke = new java.util.ArrayList<>();
                     aidStroke.add(point);
+                    remember();
                     aidMask.strokes.add(new AidMask.Stroke(aidStroke, AidMask.BRUSHES[aidBrush]));
                     getParent().requestDisallowInterceptTouchEvent(true);
                     invalidate();
