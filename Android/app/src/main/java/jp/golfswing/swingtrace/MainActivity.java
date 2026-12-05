@@ -95,6 +95,7 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         Detector.backgroundEnabled = getPreferences(MODE_PRIVATE).getBoolean(PREF_BACKGROUND, true);
+        ManualCurve.smoothing = Math.max(0, Math.min(3, getPreferences(MODE_PRIVATE).getInt(PREF_SMOOTHING, 2)));
         showEditor();
         // Only a fresh launch opens a shared video; a recreated activity keeps its session.
         Uri incoming = state == null ? incomingVideo(getIntent()) : null;
@@ -877,8 +878,8 @@ public final class MainActivity extends Activity {
                     && detections.get(frame).heads().get(0).label() == FrameTracking.TRACKED_LABEL
                     ? "コマ間追跡・要確認" : samples[frame].review() ? "AI検出・要確認" : "AI検出";
             case SHAFT -> "シャフトから推定";
-            case ESTIMATE, DOWNSWING_ESTIMATE ->
-                    ManualCurve.covers(frame, samples.length, corrections, excluded, clip.fps) ? "手動の点を結んだ曲線" : "補間";
+            case ESTIMATE, DOWNSWING_ESTIMATE -> "補間";
+            case CURVE -> "手動の点を結んだ曲線";
             case MISSING -> "未検出";
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
@@ -1055,9 +1056,23 @@ public final class MainActivity extends Activity {
         refreshReview();
     }
 
+    private static final String PREF_SMOOTHING = "manual_smoothing";
+
+    private void chooseSmoothing() {
+        new AlertDialog.Builder(this).setTitle("手動の線のなめらかさ")
+                .setSingleChoiceItems(ManualCurve.SMOOTHING_LABELS, ManualCurve.smoothing, (dialog, choice) -> {
+                    ManualCurve.smoothing = choice;
+                    getPreferences(MODE_PRIVATE).edit().putInt(PREF_SMOOTHING, choice).apply();
+                    dialog.dismiss();
+                    updateDrawing();
+                    refreshReview();
+                }).setNegativeButton("閉じる", null).show();
+    }
+
     private void trackSettings() {
         String[] settings = {"色切り替えをこのコマに設定", "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
-                "切り替え前の色", "切り替え後の色", "線の太さ"};
+                "切り替え前の色", "切り替え後の色", "線の太さ",
+                "手動の線のなめらかさ  " + ManualCurve.SMOOTHING_LABELS[ManualCurve.smoothing]};
         new AlertDialog.Builder(this).setTitle("軌道の設定").setItems(settings, (dialog, choice) -> {
             switch (choice) {
                 case 0 -> splitOverride = frame;
@@ -1065,6 +1080,7 @@ public final class MainActivity extends Activity {
                 case 2 -> { splitOverride = -1; endOverride = -1; }
                 case 3, 4 -> chooseColor(choice == 3);
                 case 5 -> chooseWidth();
+                case 6 -> chooseSmoothing();
                 default -> throw new IllegalStateException();
             }
             updateDrawing();

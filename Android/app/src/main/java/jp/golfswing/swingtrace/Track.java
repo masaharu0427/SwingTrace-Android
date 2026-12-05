@@ -17,7 +17,8 @@ final class Track {
         float distance(Point p) { return (float) Math.hypot(x - p.x, y - p.y); }
         Point clip() { return new Point(Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))); }
     }
-    enum Kind { HEAD, SHAFT, ESTIMATE, DOWNSWING_ESTIMATE, MISSING, MANUAL, EXCLUDED }
+    /** CURVE: a frame on the curve joining nearby manual taps. */
+    enum Kind { HEAD, SHAFT, ESTIMATE, DOWNSWING_ESTIMATE, MISSING, MANUAL, CURVE, EXCLUDED }
     record Sample(Point point, Kind kind, boolean review) {}
     record Shaft(int start, Point first, Point second) {}
     record Style(int before, int after, int width) {}
@@ -252,12 +253,16 @@ final class Track {
     }
 
     private static boolean visible(Sample[] rows, int i) {
-        if (rows[i].kind == Kind.MANUAL) return true;
+        if (rows[i].kind == Kind.MANUAL || rows[i].kind == Kind.CURVE) return true;
         return rows[i].kind == Kind.HEAD && (!rows[i].review
                 || i > 0 && direct(rows[i - 1]) || i + 1 < rows.length && direct(rows[i + 1]));
     }
 
-    private static boolean direct(Sample row) { return row.kind == Kind.HEAD || row.kind == Kind.MANUAL; }
+    private static boolean direct(Sample row) {
+        return row.kind == Kind.HEAD || row.kind == Kind.MANUAL || row.kind == Kind.CURVE;
+    }
+
+    static boolean manualCurve(Sample row) { return row.kind == Kind.MANUAL || row.kind == Kind.CURVE; }
 
     static Sample[] completeDownswing(Sample[] input, Timing timing, int split, int end,
                                      double fps, int width, int height) {
@@ -385,7 +390,7 @@ final class Track {
     }
 
     private static boolean jump(Sample a, Sample b, int frames, double fps, int width, int height) {
-        if (a.point == null || b.point == null || a.kind == Kind.MANUAL || b.kind == Kind.MANUAL) return false;
+        if (a.point == null || b.point == null || manualCurve(a) || manualCurve(b)) return false;
         double limit = Math.min(.65, .14 * frames * 30 / fps);
         return distance(a.point, b.point, width, height) > limit * Math.hypot(width, height);
     }
@@ -458,8 +463,19 @@ final class Track {
                 Point prev = i >= 2 && !drawing.breaks[i - 1] ? trace[i - 2] : null;
                 Point next = i < drawing.end && !drawing.breaks[i + 1] ? trace[i + 1] : null;
                 Point step = b.minus(a);
-                Point incoming = prev == null ? step : tangent(a.minus(prev), step);
-                Point outgoing = next == null ? step : tangent(step, next.minus(b));
+                Point incoming, outgoing;
+                Sample[] rows = drawing.samples;
+                if (manualCurve(rows[i - 1]) && manualCurve(rows[i])) {
+                    // Manual curves are already smooth: Catmull-Rom tangents keep them round
+                    // instead of flattening at every turn as the AI path's limited tangents do.
+                    boolean curvedBefore = prev != null && manualCurve(rows[i - 2]);
+                    boolean curvedAfter = next != null && manualCurve(rows[i + 1]);
+                    incoming = curvedBefore ? b.minus(prev).times(.5f) : step;
+                    outgoing = curvedAfter ? next.minus(a).times(.5f) : step;
+                } else {
+                    incoming = prev == null ? step : tangent(a.minus(prev), step);
+                    outgoing = next == null ? step : tangent(step, next.minus(b));
+                }
                 Point c = a.plus(incoming.times(1f / 3));
                 Point d = b.minus(outgoing.times(1f / 3));
                 Path path = drawing.split >= 0 && i > drawing.split ? after : before;

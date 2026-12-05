@@ -14,6 +14,12 @@ final class ManualCurve {
     /** Manual points at most this far apart in time are joined. */
     static final double MAX_GAP_SECONDS = .5;
 
+    /** Smoothing of the joined line: 0 none (passes through every tap), 1 weak, 2 medium, 3 strong. */
+    static volatile int smoothing = 2;
+    static final String[] SMOOTHING_LABELS = {"なし（点を必ず通る）", "弱", "中", "強"};
+    /** Jerk penalty at 30 fps; the curve keeps features longer than roughly 8, 10 and 14 frames. */
+    private static final double[] LAMBDA = {0, 3, 20, 150};
+
     private ManualCurve() {}
 
     /** Largest frame gap joined at this frame rate. */
@@ -28,14 +34,9 @@ final class ManualCurve {
         Track.Sample[] result = samples.clone();
         for (int i = 0; i < result.length; i++) {
             if (curve[i] == null || manual.containsKey(i)) continue;
-            result[i] = new Track.Sample(curve[i], Track.Kind.ESTIMATE, false);
+            result[i] = new Track.Sample(curve[i], Track.Kind.CURVE, false);
         }
         return result;
-    }
-
-    /** Whether a frame lies on a manual curve (taps included). */
-    static boolean covers(int frame, int count, Map<Integer, Track.Point> manual, Set<Integer> excluded, double fps) {
-        return frame >= 0 && frame < count && curve(count, manual, excluded, fps)[frame] != null;
     }
 
     static Track.Point[] curve(int count, Map<Integer, Track.Point> manual, Set<Integer> excluded, double fps) {
@@ -60,7 +61,66 @@ final class ManualCurve {
             out[b] = p2;
             for (int i = a + 1; i < b; i++) out[i] = centripetal(p0, p1, p2, p3, (double) (i - a) / (b - a));
         }
+        if (smoothing > 0) smooth(out, keys, LAMBDA[smoothing] * Math.pow(Math.max(.5, fps / 30), 6));
         return out;
+    }
+
+    /**
+     * Evens out the small wobbles that come from tapping a few pixels off. Each joined run is
+     * fitted with a penalty on the third difference over time (jerk), which keeps steady
+     * accelerating arcs such as the downswing. The first and last tap of a run stay fixed.
+     */
+    static void smooth(Track.Point[] curve, Map<Integer, Track.Point> taps, double lambda) {
+        for (int start = 0; start < curve.length;) {
+            if (curve[start] == null) { start++; continue; }
+            int stop = start;
+            while (stop + 1 < curve.length && curve[stop + 1] != null) stop++;
+            int n = stop - start + 1;
+            if (n >= 5) {
+                double[] x = new double[n], y = new double[n], w = new double[n];
+                for (int i = 0; i < n; i++) {
+                    x[i] = curve[start + i].x();
+                    y[i] = curve[start + i].y();
+                    // Taps count more than the frames between them; ends are pinned.
+                    w[i] = i == 0 || i == n - 1 ? 1e6 : taps.containsKey(start + i) ? 3 : 1;
+                }
+                double[] sx = whittaker(x, w, lambda), sy = whittaker(y, w, lambda);
+                for (int i = 0; i < n; i++) curve[start + i] = new Track.Point((float) sx[i], (float) sy[i]);
+            }
+            start = stop + 1;
+        }
+    }
+
+    /** Solves (W + lambda D'D) z = W v with D the third difference; banded, no pivoting (SPD). */
+    static double[] whittaker(double[] v, double[] w, double lambda) {
+        int n = v.length, band = 3;
+        int[] d = {-1, 3, -3, 1};
+        double[][] a = new double[n][2 * band + 1]; // a[i][band + j - i] = A[i][j]
+        double[] b = new double[n];
+        for (int i = 0; i < n; i++) {
+            a[i][band] += w[i];
+            b[i] = w[i] * v[i];
+        }
+        for (int r = 0; r + 3 < n; r++) {
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 4; j++) a[r + i][band + j - i] += lambda * d[i] * d[j];
+            }
+        }
+        for (int k = 0; k < n; k++) {
+            for (int i = k + 1; i <= Math.min(n - 1, k + band); i++) {
+                double f = a[i][band + k - i] / a[k][band];
+                if (f == 0) continue;
+                for (int j = k; j <= Math.min(n - 1, k + band); j++) a[i][band + j - i] -= f * a[k][band + j - k];
+                b[i] -= f * b[k];
+            }
+        }
+        double[] z = new double[n];
+        for (int i = n - 1; i >= 0; i--) {
+            double sum = b[i];
+            for (int j = i + 1; j <= Math.min(n - 1, i + band); j++) sum -= a[i][band + j - i] * z[j];
+            z[i] = sum / a[i][band];
+        }
+        return z;
     }
 
     private static boolean joined(int a, int b, int gap, Set<Integer> excluded) {
