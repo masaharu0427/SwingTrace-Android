@@ -205,6 +205,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showEditor() {
+        stopPlayback();
         releaseFrameView();
         counter = null;
         shaftHint = null;
@@ -234,7 +235,8 @@ public final class MainActivity extends Activity {
                     false, this::toggleBackground), 4);
             if (samples == null) {
                 String action = canResumeAnalysis() ? "解析を再開する" : "自動追跡する";
-                add(content, button(action, true, this::analyze), 5);
+                add(content, button("手動で点を打つ（自動追跡なし）", true, this::startManual), 5);
+                add(content, button(action, false, this::analyze), 5);
             }
         } else {
             add(content, label("60秒以内のスイング動画を選んでください。解析と書き出しは端末内で行います。", 14, MUTED), 6);
@@ -292,7 +294,7 @@ public final class MainActivity extends Activity {
         slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (fromUser && !changingSlider) showFrame(value);
+                if (fromUser && !changingSlider) { stopPlayback(); showFrame(value); }
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {}
             @Override public void onStopTrackingTouch(SeekBar bar) {}
@@ -302,11 +304,16 @@ public final class MainActivity extends Activity {
             previewZoom.reset();
             if (frameView != null) frameView.zoomChanged();
         }), 4);
-        actions(content, button("◀ 1コマ", false, () -> showFrame(frame - 1)),
-                button("1コマ ▶", false, () -> showFrame(frame + 1)));
+        playButton = button("▶ 再生", false, this::togglePlayback);
+        actions(content, playButton, button("速さ  " + PLAY_LABELS[playSpeed], false, () -> {
+            playSpeed = (playSpeed + 1) % PLAY_RATES.length;
+            showEditor();
+        }));
+        actions(content, button("◀ 1コマ", false, () -> { stopPlayback(); showFrame(frame - 1); }),
+                button("1コマ ▶", false, () -> { stopPlayback(); showFrame(frame + 1); }));
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正。0.5秒以内に打った点どうしは、AIを使わず点を通る曲線でつなぎます。", 13, MUTED);
+        TextView hint = label("再生・コマ送りで確認し、一時停止中にヘッドをタップ。2本指で拡大・縮小。0.5秒以内に打った点どうしは、AIを使わず点を通る曲線でつなぎます。", 13, MUTED);
         add(content, hint, 5);
         actions(content, button("このコマを除外", false, () -> {
             corrections.remove(frame);
@@ -477,6 +484,30 @@ public final class MainActivity extends Activity {
                     dialog.dismiss();
                     showEditor();
                 }).setNegativeButton("閉じる", null).show();
+    }
+
+    /** Opens the frame editor without AI: every head position comes from the user's taps. */
+    private void startManual() {
+        Clip input = clip;
+        DetectionCache storage = cache;
+        runJob("手動モードを準備しています…", () -> {
+            var empty = new ArrayList<Detector.Result>(input.frameCount);
+            for (int i = 0; i < input.frameCount; i++) empty.add(new Detector.Result(List.of(), null));
+            saveResults(storage, "result", input.frameCount, empty);
+            return empty;
+        }, empty -> {
+            detections = empty;
+            corrections.clear();
+            excluded.clear();
+            splitOverride = -1;
+            endOverride = -1;
+            shaftPlacement.cancel();
+            refreshCorrections();
+            frame = 0;
+            saveSession();
+            operation = "手動モード：再生・コマ送りでヘッドの位置を確認し、タップして点を打ってください。";
+            showEditor();
+        });
     }
 
     private void analyze() {
@@ -878,6 +909,42 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // Preview playback in the frame editor: shows frames one by one at the chosen speed and
+    // waits for each frame to load, so it slows down rather than skipping frames.
+    private static final double[] PLAY_RATES = {1, .5, .25, .1};
+    private static final String[] PLAY_LABELS = {"等速", "1/2", "1/4", "1/10"};
+    private int playSpeed = 2;
+    private boolean playing;
+    private Button playButton;
+    private final android.os.Handler playHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable playStep = () -> {
+        if (!playing || frameView == null || samples == null) return;
+        if (frame >= samples.length - 1) { stopPlayback(); return; }
+        showFrame(frame + 1);
+    };
+
+    private void togglePlayback() {
+        if (playing) { stopPlayback(); return; }
+        if (frameView == null || samples == null) return;
+        if (frame >= samples.length - 1) showFrame(0);
+        playing = true;
+        if (playButton != null) playButton.setText("‖ 一時停止");
+        schedulePlayback(android.os.SystemClock.uptimeMillis());
+    }
+
+    private void stopPlayback() {
+        playing = false;
+        playHandler.removeCallbacks(playStep);
+        if (playButton != null) playButton.setText("▶ 再生");
+    }
+
+    private void schedulePlayback(long frameRequested) {
+        playHandler.removeCallbacks(playStep);
+        long interval = Math.round(1000 / (clip.fps * PLAY_RATES[playSpeed]));
+        long waited = android.os.SystemClock.uptimeMillis() - frameRequested;
+        playHandler.postDelayed(playStep, Math.max(0, interval - waited));
+    }
+
     private void showFrame(int requested) {
         if (frameView == null) return;
         int target = Math.min(samples.length - 1, Math.max(0, requested));
@@ -889,8 +956,12 @@ public final class MainActivity extends Activity {
         refreshReview();
         FrameView view = frameView;
         int request = frameRequest.incrementAndGet();
-        if (view.bitmap != null && view.bitmapIndex == target) return;
+        if (view.bitmap != null && view.bitmapIndex == target) {
+            if (playing) schedulePlayback(android.os.SystemClock.uptimeMillis());
+            return;
+        }
         Clip source = clip;
+        long started = android.os.SystemClock.uptimeMillis();
         frameWorker.submit(() -> {
             if (request != frameRequest.get()) return;
             try (var reader = source.open()) {
@@ -899,10 +970,12 @@ public final class MainActivity extends Activity {
                     if (request == frameRequest.get() && frameView == view && !destroyed) {
                         view.setBitmap(bitmap, target);
                         updateShaftPrompt();
+                        if (playing) schedulePlayback(started);
                     } else bitmap.recycle();
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
+                    stopPlayback();
                     if (request == frameRequest.get() && !destroyed) status.setText("映像のコマを表示できませんでした。");
                 });
             }
@@ -917,6 +990,7 @@ public final class MainActivity extends Activity {
     }
 
     private void onFramePoint(Track.Point point) {
+        stopPlayback();
         if (shaftPlacement.active()) {
             Track.Shaft placed = shaftPlacement.tap(frame, point);
             if (placed != null) {
@@ -1158,6 +1232,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        stopPlayback();
         if (player != null && player.isPlaying()) player.pause();
     }
 
