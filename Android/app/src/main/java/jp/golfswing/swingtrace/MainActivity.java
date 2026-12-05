@@ -303,6 +303,10 @@ public final class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar bar) {}
         });
         add(content, slider, 4);
+        timeline = new TimelineView();
+        content.addView(timeline, new LinearLayout.LayoutParams(-1, dp(16)));
+        add(content, label("帯の色　水色：手動（打った点を結ぶ線）　灰：自動（AI）　白い印：打った点　赤：除外",
+                12, MUTED), 2);
         add(content, button("プレビューの拡大を戻す", false, () -> {
             previewZoom.reset();
             if (frameView != null) frameView.zoomChanged();
@@ -316,16 +320,24 @@ public final class MainActivity extends Activity {
         actions(content, playButton, speedButton);
         actions(content, button("◀ 1コマ", false, () -> { stopPlayback(); showFrame(frame - 1); }),
                 button("1コマ ▶", false, () -> { stopPlayback(); showFrame(frame + 1); }));
+        undoButton = button("↶ 元に戻す", false, () -> undo(true));
+        redoButton = button("↷ やり直す", false, () -> undo(false));
+        actions(content, undoButton, redoButton);
+        refreshUndo();
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("再生・コマ送りで確認し、一時停止中にヘッドをタップ。2本指で拡大・縮小。0.5秒以内に打った点どうしは、AIを使わず点を通る曲線でつなぎます。", 13, MUTED);
+        TextView hint = label("一時停止中にヘッドをタップすると点が入ります。点どうしの間が0.5秒以内なら、"
+                + "その区間はAIを使わず点を結ぶ線になり（帯が水色）、両端はAIの線につながります。"
+                + "点はドラッグで動かせます。2本指で拡大・縮小。", 13, MUTED);
         add(content, hint, 5);
         buildPointEditor(content);
         actions(content, button("このコマを除外", false, () -> {
+            remember();
             corrections.remove(frame);
             excluded.add(frame);
             refreshCorrections();
         }), button("このコマの修正を戻す", false, () -> {
+            remember();
             corrections.remove(frame);
             excluded.remove(frame);
             refreshCorrections();
@@ -422,6 +434,8 @@ public final class MainActivity extends Activity {
         shaftPlacement.reset();
         splitOverride = -1;
         endOverride = -1;
+        undoStack.clear();
+        redoStack.clear();
         corrections.clear();
         excluded.clear();
         frame = 0;
@@ -492,6 +506,53 @@ public final class MainActivity extends Activity {
                 }).setNegativeButton("閉じる", null).show();
     }
 
+    // Undo / redo of every change to taps, exclusions and the colour switch / draw end.
+    private record Edit(java.util.Map<Integer, Track.Point> corrections, java.util.Set<Integer> excluded,
+                        int split, int end) {}
+    private final java.util.ArrayDeque<Edit> undoStack = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<Edit> redoStack = new java.util.ArrayDeque<>();
+    private Button undoButton, redoButton;
+
+    private Edit snapshot() {
+        return new Edit(new java.util.HashMap<>(corrections), new java.util.HashSet<>(excluded), splitOverride, endOverride);
+    }
+
+    /** Call before changing taps, exclusions or overrides. */
+    private void remember() {
+        undoStack.push(snapshot());
+        while (undoStack.size() > 100) undoStack.removeLast();
+        redoStack.clear();
+        refreshUndo();
+    }
+
+    private void undo(boolean back) {
+        var from = back ? undoStack : redoStack;
+        var to = back ? redoStack : undoStack;
+        if (from.isEmpty()) return;
+        stopPlayback();
+        to.push(snapshot());
+        Edit edit = from.pop();
+        corrections.clear();
+        corrections.putAll(edit.corrections());
+        excluded.clear();
+        excluded.addAll(edit.excluded());
+        splitOverride = edit.split();
+        endOverride = edit.end();
+        if (!corrections.containsKey(selectedPoint)) selectedPoint = -1;
+        refreshCorrections();
+        refreshRangeLimit();
+        if (!editingPoints) setEditingPoints(false);
+        status.setText(back ? "1つ前の状態に戻しました。" : "やり直しました。");
+        refreshUndo();
+    }
+
+    private void refreshUndo() {
+        if (undoButton != null) undoButton.setEnabled(!undoStack.isEmpty());
+        if (redoButton != null) redoButton.setEnabled(!redoStack.isEmpty());
+        if (undoButton != null) undoButton.setAlpha(undoStack.isEmpty() ? .4f : 1);
+        if (redoButton != null) redoButton.setAlpha(redoStack.isEmpty() ? .4f : 1);
+    }
+
     // Point editing: all manual taps are shown on the preview together with the whole line, and
     // each can be dragged like an anchor in a drawing program.
     private boolean editingPoints;
@@ -543,6 +604,7 @@ public final class MainActivity extends Activity {
             status.setText("点をタップして選んでから削除してください。");
             return;
         }
+        remember();
         corrections.remove(selectedPoint);
         selectedPoint = -1;
         pointsChanged();
@@ -552,6 +614,7 @@ public final class MainActivity extends Activity {
         if (corrections.isEmpty()) return;
         new AlertDialog.Builder(this).setMessage("打った点 " + corrections.size() + " 点をすべて消しますか？")
                 .setNegativeButton("戻る", null).setPositiveButton("消す", (d, w) -> {
+                    remember();
                     corrections.clear();
                     selectedPoint = -1;
                     pointsChanged();
@@ -574,6 +637,8 @@ public final class MainActivity extends Activity {
             return empty;
         }, empty -> {
             detections = empty;
+            undoStack.clear();
+            redoStack.clear();
             corrections.clear();
             excluded.clear();
             splitOverride = -1;
@@ -609,6 +674,8 @@ public final class MainActivity extends Activity {
             return analysis;
         }, found -> {
             detections = found.results;
+            undoStack.clear();
+            redoStack.clear();
             corrections.clear();
             excluded.clear();
             splitOverride = -1;
@@ -948,6 +1015,7 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshReview() {
+        if (timeline != null) timeline.invalidate();
         if (counter == null || samples == null) return;
         String state = switch (drawing.samples()[frame].kind()) {
             case HEAD -> !detections.get(frame).heads().isEmpty()
@@ -986,40 +1054,81 @@ public final class MainActivity extends Activity {
         }
     }
 
-    // Preview playback in the frame editor: shows frames one by one at the chosen speed and
-    // waits for each frame to load, so it slows down rather than skipping frames.
-    private static final double[] PLAY_RATES = {1, .5, .25, .1};
-    private static final String[] PLAY_LABELS = {"等速", "1/2", "1/4", "1/10"};
-    private int playSpeed = 2;
-    private boolean playing;
+    // Preview playback in the frame editor. Frames are decoded in order on their own thread and
+    // shown at a fixed number of frames per second, independent of the video's frame rate:
+    // a 240 fps slow-motion file at 30 frames/s plays like the slow motion in the Photos app.
+    private static final double[] PLAY_RATES = {30, 15, 8, 4};
+    private static final String[] PLAY_LABELS = {"30コマ/秒", "15コマ/秒", "8コマ/秒", "4コマ/秒"};
+    private int playSpeed = 0;
+    private volatile boolean playing;
+    private Thread playThread;
     private Button playButton;
-    private final android.os.Handler playHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable playStep = () -> {
-        if (!playing || frameView == null || samples == null) return;
-        if (frame >= samples.length - 1) { stopPlayback(); return; }
-        showFrame(frame + 1);
-    };
 
     private void togglePlayback() {
         if (playing) { stopPlayback(); return; }
-        if (frameView == null || samples == null) return;
-        if (frame >= samples.length - 1) showFrame(0);
+        if (frameView == null || samples == null || clip == null) return;
+        int last = samples.length - 1;
+        int start = frame >= last ? 0 : frame + 1;
+        Clip source = clip;
+        double rate = PLAY_RATES[playSpeed];
         playing = true;
         if (playButton != null) playButton.setText("‖ 一時停止");
-        schedulePlayback(android.os.SystemClock.uptimeMillis());
+        Thread thread = new Thread(() -> playFrom(source, start, last, rate), "preview-playback");
+        playThread = thread;
+        thread.start();
+    }
+
+    private void playFrom(Clip source, int start, int last, double rate) {
+        Clip.FrameReader reader = null;
+        boolean sequential = true;
+        try {
+            try {
+                reader = source.openFrames(source.time(start), true, false);
+            } catch (Clip.SequentialReadFailure failure) {
+                sequential = false;
+                reader = source.openFrames(0, false, false);
+            }
+            long due = android.os.SystemClock.uptimeMillis();
+            for (int f = start; f <= last && playing; f++) {
+                Clip.Sample sample = source.readSample(reader, source.time(f), sequential);
+                due += Math.round(1000 / rate);
+                long wait = due - android.os.SystemClock.uptimeMillis();
+                if (wait > 0) Thread.sleep(wait);
+                else due = android.os.SystemClock.uptimeMillis(); // decoding is slower: do not rush later
+                int shown = f;
+                Bitmap bitmap = sample.bitmap();
+                runOnUiThread(() -> {
+                    if (!playing || frameView == null || destroyed) { bitmap.recycle(); return; }
+                    showPlayedFrame(shown, bitmap);
+                });
+            }
+        } catch (InterruptedException ignored) {
+        } catch (Exception error) {
+            runOnUiThread(() -> { if (!destroyed) status.setText("再生できませんでした。コマ送りで確認してください。"); });
+        } finally {
+            if (reader != null) try { reader.close(); } catch (Exception ignored) {}
+            Thread self = Thread.currentThread();
+            runOnUiThread(() -> { if (playThread == self) stopPlayback(); });
+        }
+    }
+
+    private void showPlayedFrame(int shown, Bitmap bitmap) {
+        frameRequest.incrementAndGet();
+        frame = shown;
+        shaftPlacement.onFrameChanged(shown);
+        changingSlider = true;
+        slider.setProgress(shown);
+        changingSlider = false;
+        frameView.setBitmap(bitmap, shown);
+        refreshReview();
     }
 
     private void stopPlayback() {
         playing = false;
-        playHandler.removeCallbacks(playStep);
+        Thread thread = playThread;
+        playThread = null;
+        if (thread != null) thread.interrupt();
         if (playButton != null) playButton.setText("▶ 再生");
-    }
-
-    private void schedulePlayback(long frameRequested) {
-        playHandler.removeCallbacks(playStep);
-        long interval = Math.round(1000 / (clip.fps * PLAY_RATES[playSpeed]));
-        long waited = android.os.SystemClock.uptimeMillis() - frameRequested;
-        playHandler.postDelayed(playStep, Math.max(0, interval - waited));
     }
 
     private void showFrame(int requested) {
@@ -1033,12 +1142,8 @@ public final class MainActivity extends Activity {
         refreshReview();
         FrameView view = frameView;
         int request = frameRequest.incrementAndGet();
-        if (view.bitmap != null && view.bitmapIndex == target) {
-            if (playing) schedulePlayback(android.os.SystemClock.uptimeMillis());
-            return;
-        }
+        if (view.bitmap != null && view.bitmapIndex == target) return;
         Clip source = clip;
-        long started = android.os.SystemClock.uptimeMillis();
         frameWorker.submit(() -> {
             if (request != frameRequest.get()) return;
             try (var reader = source.open()) {
@@ -1047,12 +1152,10 @@ public final class MainActivity extends Activity {
                     if (request == frameRequest.get() && frameView == view && !destroyed) {
                         view.setBitmap(bitmap, target);
                         updateShaftPrompt();
-                        if (playing) schedulePlayback(started);
                     } else bitmap.recycle();
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    stopPlayback();
                     if (request == frameRequest.get() && !destroyed) status.setText("映像のコマを表示できませんでした。");
                 });
             }
@@ -1075,6 +1178,16 @@ public final class MainActivity extends Activity {
                 shaftPlacement.adjust(placed);
             }
         } else {
+            Track.Point existing = corrections.get(frame);
+            var area = previewZoom.bounds();
+            if (existing != null && Math.hypot((point.x() - existing.x()) * area.width(),
+                    (point.y() - existing.y()) * area.height()) > dp(40)) {
+                // A stray touch must not throw an existing point across the screen.
+                status.setText("このコマには点があります。点をドラッグして動かすか、"
+                        + "「このコマの修正を戻す」で消してから打ち直してください。");
+                return;
+            }
+            remember();
             excluded.remove(frame);
             corrections.put(frame, point);
             refreshCorrections();
@@ -1151,6 +1264,7 @@ public final class MainActivity extends Activity {
                 "切り替え前の色", "切り替え後の色", "線の太さ",
                 "手動の線のなめらかさ  " + ManualCurve.SMOOTHING_LABELS[ManualCurve.smoothing]};
         new AlertDialog.Builder(this).setTitle("軌道の設定").setItems(settings, (dialog, choice) -> {
+            if (choice <= 2) remember();
             switch (choice) {
                 case 0 -> splitOverride = frame;
                 case 1 -> endOverride = frame;
@@ -1417,6 +1531,50 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private TimelineView timeline;
+
+    /** Strip under the slider showing, frame by frame, where the line is manual or AI. */
+    private final class TimelineView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        TimelineView() {
+            super(MainActivity.this);
+            setContentDescription("手動と自動の区間");
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (drawing == null || slider == null) return;
+            Track.Sample[] rows = drawing.samples();
+            int count = rows.length;
+            if (count < 2) return;
+            float left = slider.getPaddingLeft(), right = getWidth() - slider.getPaddingRight();
+            float step = (right - left) / (count - 1), top = dp(4), bottom = getHeight() - dp(4);
+            for (int i = 0; i < count; i++) {
+                int color = switch (rows[i].kind()) {
+                    case MANUAL, CURVE -> 0xff52e3ff;
+                    case HEAD -> rows[i].review() ? 0xff4f666c : 0xff8aa3a9;
+                    case SHAFT, ESTIMATE, DOWNSWING_ESTIMATE -> 0xff4f666c;
+                    case EXCLUDED -> 0xffe05a5a;
+                    case MISSING -> 0xff22343a;
+                };
+                if (excluded.contains(i)) color = 0xffe05a5a;
+                paint.setColor(color);
+                float x = left + step * i;
+                canvas.drawRect(x - step / 2, top, x + step / 2 + .5f, bottom, paint);
+            }
+            paint.setColor(Color.WHITE);
+            for (int key : corrections.keySet()) {
+                if (key < 0 || key >= count) continue;
+                float x = left + step * key;
+                canvas.drawRect(x - dp(1), 0, x + dp(1), getHeight(), paint);
+            }
+            paint.setColor(ACCENT);
+            float x = left + step * frame;
+            canvas.drawRect(x - dp(1.5f), 0, x + dp(1.5f), getHeight(), paint);
+        }
+    }
+
     private final class FrameView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF rect = new RectF();
@@ -1539,6 +1697,7 @@ public final class MainActivity extends Activity {
             int best = -1;
             double bestDistance = dp(26);
             for (var entry : corrections.entrySet()) {
+                if (!editingPoints && entry.getKey() != bitmapIndex) continue;
                 double distance = pixelDistance(x, y, entry.getValue());
                 if (distance <= bestDistance) { best = entry.getKey(); bestDistance = distance; }
             }
@@ -1560,7 +1719,10 @@ public final class MainActivity extends Activity {
                 }
                 case MotionEvent.ACTION_MOVE -> {
                     if (draggingPoint < 0) return false;
-                    if (Math.hypot(x - downX, y - downY) > touchSlop) dragged = true;
+                    if (!dragged && Math.hypot(x - downX, y - downY) > touchSlop) {
+                        dragged = true;
+                        remember();
+                    }
                     if (dragged && rect.width() > 0) {
                         corrections.put(draggingPoint, new Track.Point(
                                 dragOrigin.x() + (x - downX) / rect.width(),
@@ -1576,7 +1738,7 @@ public final class MainActivity extends Activity {
                     draggingPoint = -1;
                     if (event.getActionMasked() == MotionEvent.ACTION_UP && !dragged) {
                         performClick();
-                        selectPoint(released);
+                        if (editingPoints) selectPoint(released);
                     } else saveSession();
                     return true;
                 }
@@ -1610,7 +1772,7 @@ public final class MainActivity extends Activity {
                 downY = previousY = y;
                 if (previewZoom.enlarged()) getParent().requestDisallowInterceptTouchEvent(true);
                 if (shaftPlacement.active() || shaftPlacement.adjusting()) shaftGesture = adjustShaftTouch(event);
-                else if (editingPoints) pointGesture = editPointTouch(event);
+                else pointGesture = editPointTouch(event);
             } else if (event.getPointerCount() > 1 && !multiTouch) {
                 multiTouch = true;
                 getParent().requestDisallowInterceptTouchEvent(true);
