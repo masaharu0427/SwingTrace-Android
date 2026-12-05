@@ -32,9 +32,6 @@ final class BatchedFrames implements AutoCloseable {
 
     boolean usingBatches() { return batchEnabled; }
 
-    /** Size and pixel format of the first decoded batch frame, for diagnostics. */
-    static volatile String firstRaw;
-
     Bitmap frame(int index) {
         if (batchEnabled) {
             long time = clip.time(index);
@@ -47,7 +44,6 @@ final class BatchedFrames implements AutoCloseable {
                     if (frames == null || frames.isEmpty()) throw new IllegalStateException("Empty frame batch");
                 }
                 Bitmap raw = frames.get(source - firstIndex);
-                if (firstRaw == null) firstRaw = raw.getWidth() + "×" + raw.getHeight() + " " + raw.getConfig();
                 if (raw.getWidth() != clip.originalWidth || raw.getHeight() != clip.originalHeight)
                     throw new IllegalStateException("Different frame orientation");
                 Bitmap candidate = Bitmap.createScaledBitmap(raw, clip.width, clip.height, true);

@@ -49,19 +49,8 @@ final class Detector implements AutoCloseable {
     /** Head or shaft-tip candidates dropped because the spot looked as it did in the first frame. */
     static int backgroundRejected;
 
-    // What the model received and returned on the first inference of an analysis (diagnostics).
-    static Bitmap firstInput;
-    static String firstInputColor = "-";
-    static float firstShaft = -1, firstHead = -1, firstHand = -1;
-    private boolean recordOutput;
-
     static void resetStats() {
-        sessionRebuilds = selfChecks = impossibleOutputs = 0;
-        selfCheck = "-";
-        if (firstInput != null) firstInput.recycle();
-        firstInput = null;
-        firstInputColor = "-";
-        firstShaft = firstHead = firstHand = -1;
+        sessionRebuilds = impossibleOutputs = 0;
         inferences = 0;
         backgroundRejected = 0;
         prepNanos = 0;
@@ -267,69 +256,9 @@ final class Detector implements AutoCloseable {
         }
     }
 
-    // Self-check. On one phone the multi-threaded CPU session sometimes started broken and returned
-    // nonsense for a whole analysis (head 0.00, shaft 0.00, hand exactly 1.00 on a normal frame).
-    // A single-threaded session with basic optimizations is slow but dependable, so it checks the
-    // fast session on the first inference and then every CHECK_EVERY inferences.
-    static final int CHECK_EVERY = 25;
-    static int sessionRebuilds, selfChecks;
-    static String selfCheck = "-";
-    private OrtSession reference;
-    private int sinceCheck = CHECK_EVERY;
-
-    private OrtSession referenceSession() throws Exception {
-        if (reference == null) reference = cpuSession(1, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
-        return reference;
-    }
-
-    /** Same scores within .03 everywhere, and no NaN. Healthy sessions differ by about 1e-5. */
-    private static boolean agrees(float[][] a, float[][] b) {
-        if (a.length != b.length || a[0].length != b[0].length) return false;
-        for (int row = 4; row < 7; row++) {
-            for (int i = 0; i < a[row].length; i++) {
-                float x = a[row][i], y = b[row][i];
-                if (Float.isNaN(x) || Float.isNaN(y) || Math.abs(x - y) > .03f) return false;
-            }
-        }
-        return true;
-    }
-
-    private float[][] checked(float[][] rows, int modelWidth, int modelHeight) throws Exception {
-        if (++sinceCheck < CHECK_EVERY) return rows;
-        sinceCheck = 0;
-        selfChecks++;
-        float[][] expected = runRaw(referenceSession(), modelWidth, modelHeight);
-        if (agrees(rows, expected)) {
-            if ("-".equals(selfCheck)) selfCheck = "正常";
-            return rows;
-        }
-        for (int attempt = 0; attempt < 3; attempt++) {
-            session.close();
-            session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.ALL_OPT);
-            sessionRebuilds++;
-            rows = runRaw(session, modelWidth, modelHeight);
-            if (agrees(rows, expected)) {
-                selfCheck = "異常を検出し作り直して正常化（" + sessionRebuilds + "回）";
-                return rows;
-            }
-        }
-        // Rebuilding did not help: run this analysis on the dependable session.
-        session.close();
-        session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
-        rows = runRaw(session, modelWidth, modelHeight);
-        if (!agrees(rows, expected)) {
-            session.close();
-            session = cpuSession(1, OrtSession.SessionOptions.OptLevel.BASIC_OPT);
-            rows = expected;
-            selfCheck = "異常が続くため1スレッドの安全な設定に切替（遅くなります）";
-        } else {
-            selfCheck = "異常が続くため最適化を控えめな設定に切替";
-        }
-        sinceCheck = 0;
-        return rows;
-    }
-
-    static int impossibleOutputs;
+    // Impossible-output check. With ONNX Runtime 1.23.2 a session sometimes started broken and
+    // returned nonsense for a whole analysis. 1.20.0 has not shown it, so only this cheap check stays.
+    static int impossibleOutputs, sessionRebuilds;
 
     /**
      * Scores no real frame produces: NaN, or every class pinned at 1.00, or the head and shaft
@@ -350,20 +279,15 @@ final class Detector implements AutoCloseable {
         return pinned || handsOnly;
     }
 
-    /** Rebuilds both sessions and recomputes; stops the analysis if the output is still impossible. */
+    /** Rebuilds the session and recomputes; stops the analysis if the output is still impossible. */
     private float[][] recover(int modelWidth, int modelHeight) throws Exception {
         impossibleOutputs++;
         for (int attempt = 0; attempt < 2; attempt++) {
             session.close();
             session = cpuSession(THREADS, OrtSession.SessionOptions.OptLevel.ALL_OPT);
-            if (reference != null) reference.close();
-            reference = null;
             sessionRebuilds++;
             float[][] rows = runRaw(session, modelWidth, modelHeight);
-            if (!impossible(rows)) {
-                selfCheck = "AIの出力異常を検出し作り直して正常化";
-                return rows;
-            }
+            if (!impossible(rows)) return rows;
         }
         throw new java.io.IOException("AIが正しく計算できない状態です（ありえない出力を検出）。"
                 + "アプリを完全に終了してから、もう一度解析してください。");
@@ -395,17 +319,6 @@ final class Detector implements AutoCloseable {
             canvas.drawColor(Color.rgb(114, 114, 114));
             canvas.drawBitmap(frame, source, new RectF(px, py, px + w, py + h), filter);
             prepared.getPixels(pixels, 0, modelWidth, 0, 0, modelWidth, modelHeight);
-            if (inferences == 0 && firstInput == null) {
-                firstInput = prepared.copy(Bitmap.Config.ARGB_8888, false);
-                long r = 0, g = 0, b = 0;
-                for (int i = 0; i < plane; i++) {
-                    r += (pixels[i] >>> 16) & 255;
-                    g += (pixels[i] >>> 8) & 255;
-                    b += pixels[i] & 255;
-                }
-                firstInputColor = modelWidth + "×" + modelHeight + " 平均色 " + r / plane + "/" + g / plane + "/" + b / plane;
-                recordOutput = true;
-            }
         } finally {
             prepared.recycle();
         }
@@ -451,17 +364,8 @@ final class Detector implements AutoCloseable {
     private Result runModel(int modelWidth, int modelHeight, float scale, int px, int py,
                             int cropLeft, int cropTop, int frameWidth, int frameHeight) throws Exception {
         {
-            float[][] rows = checked(runRaw(session, modelWidth, modelHeight), modelWidth, modelHeight);
+            float[][] rows = runRaw(session, modelWidth, modelHeight);
             if (impossible(rows)) rows = recover(modelWidth, modelHeight);
-            if (recordOutput && rows.length == 7) {
-                recordOutput = false;
-                firstShaft = firstHead = firstHand = 0;
-                for (int i = 0; i < rows[0].length; i++) {
-                    firstShaft = Math.max(firstShaft, rows[4][i]);
-                    firstHead = Math.max(firstHead, rows[5][i]);
-                    firstHand = Math.max(firstHand, rows[6][i]);
-                }
-            }
             return decode(rows, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
         }
     }
@@ -542,7 +446,6 @@ final class Detector implements AutoCloseable {
 
     @Override public void close() throws Exception {
         if (background != null) background.recycle();
-        if (reference != null) reference.close();
         session.close();
     }
 }
