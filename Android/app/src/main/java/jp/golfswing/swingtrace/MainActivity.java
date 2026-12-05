@@ -98,6 +98,8 @@ public final class MainActivity extends Activity {
         getWindow().setNavigationBarColor(BACKGROUND);
         Detector.backgroundEnabled = getPreferences(MODE_PRIVATE).getBoolean(PREF_BACKGROUND, true);
         ManualCurve.smoothing = Math.max(0, Math.min(3, getPreferences(MODE_PRIVATE).getInt(PREF_SMOOTHING, 2)));
+        ManualCurve.maxGapSeconds = ManualCurve.GAP_CHOICES[
+                Math.max(0, Math.min(3, getPreferences(MODE_PRIVATE).getInt(PREF_GAP, 1)))];
         showEditor();
         // Only a fresh launch opens a shared video; a recreated activity keeps its session.
         Uri incoming = state == null ? incomingVideo(getIntent()) : null;
@@ -305,7 +307,7 @@ public final class MainActivity extends Activity {
         add(content, slider, 4);
         timeline = new TimelineView();
         content.addView(timeline, new LinearLayout.LayoutParams(-1, dp(16)));
-        add(content, label("帯の色　水色：手動（打った点を結ぶ線）　灰：自動（AI）　白い印：打った点　赤：除外",
+        add(content, label("帯の色　水色：手動（打った点を結ぶ線）　灰：自動（AI）　白い印：打った点　赤：除外　橙：描画終了",
                 12, MUTED), 2);
         add(content, button("プレビューの拡大を戻す", false, () -> {
             previewZoom.reset();
@@ -326,7 +328,7 @@ public final class MainActivity extends Activity {
         refreshUndo();
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("一時停止中にヘッドをタップすると点が入ります。点どうしの間が0.5秒以内なら、"
+        TextView hint = label("一時停止中にヘッドをタップすると点が入ります。点どうしの間が「点をつなぐ間隔」（初期1秒）以内なら、"
                 + "その区間はAIを使わず点を結ぶ線になり（帯が水色）、両端はAIの線につながります。"
                 + "点はドラッグで動かせます。2本指で拡大・縮小。", 13, MUTED);
         add(content, hint, 5);
@@ -1028,7 +1030,14 @@ public final class MainActivity extends Activity {
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
         };
-        counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state);
+        String note = "";
+        if (drawing.end() < frame) note = "\n描画終了（" + (drawing.end() + 1) + "コマ目）より後なので線は描かれません。"
+                + "「軌道の設定」→「切り替え・終了を自動に戻す」で解除できます。";
+        else if (corrections.containsKey(frame) && drawing.samples()[frame].kind() == Track.Kind.MANUAL
+                && ManualCurve.curve(samples.length, corrections, excluded, clip.fps, estimated)[frame] == null)
+            note = "\nこの点は前後の点から離れているため、線でつながっていません。間に点を足すか、"
+                    + "「軌道の設定」→「点をつなぐ間隔」を広げてください。";
+        counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state + note);
         updateShaftPrompt();
         if (frameView != null) frameView.invalidate();
     }
@@ -1248,6 +1257,25 @@ public final class MainActivity extends Activity {
 
     private static final String PREF_SMOOTHING = "manual_smoothing";
 
+    private static final String PREF_GAP = "manual_gap";
+
+    private int gapChoice() {
+        for (int i = 0; i < ManualCurve.GAP_CHOICES.length; i++)
+            if (ManualCurve.GAP_CHOICES[i] == ManualCurve.maxGapSeconds) return i;
+        return 1;
+    }
+
+    private void chooseGap() {
+        new AlertDialog.Builder(this).setTitle("点をつなぐ間隔（動画の時間）")
+                .setSingleChoiceItems(ManualCurve.GAP_LABELS, gapChoice(), (dialog, choice) -> {
+                    remember();
+                    ManualCurve.maxGapSeconds = ManualCurve.GAP_CHOICES[choice];
+                    getPreferences(MODE_PRIVATE).edit().putInt(PREF_GAP, choice).apply();
+                    dialog.dismiss();
+                    refreshCorrections();
+                }).setNegativeButton("閉じる", null).show();
+    }
+
     private void chooseSmoothing() {
         new AlertDialog.Builder(this).setTitle("手動の線のなめらかさ")
                 .setSingleChoiceItems(ManualCurve.SMOOTHING_LABELS, ManualCurve.smoothing, (dialog, choice) -> {
@@ -1262,7 +1290,8 @@ public final class MainActivity extends Activity {
     private void trackSettings() {
         String[] settings = {"色切り替えをこのコマに設定", "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
                 "切り替え前の色", "切り替え後の色", "線の太さ",
-                "手動の線のなめらかさ  " + ManualCurve.SMOOTHING_LABELS[ManualCurve.smoothing]};
+                "手動の線のなめらかさ  " + ManualCurve.SMOOTHING_LABELS[ManualCurve.smoothing],
+                "点をつなぐ間隔  " + ManualCurve.GAP_LABELS[gapChoice()]};
         new AlertDialog.Builder(this).setTitle("軌道の設定").setItems(settings, (dialog, choice) -> {
             if (choice <= 2) remember();
             switch (choice) {
@@ -1272,6 +1301,7 @@ public final class MainActivity extends Activity {
                 case 3, 4 -> chooseColor(choice == 3);
                 case 5 -> chooseWidth();
                 case 6 -> chooseSmoothing();
+                case 7 -> chooseGap();
                 default -> throw new IllegalStateException();
             }
             updateDrawing();
@@ -1562,6 +1592,13 @@ public final class MainActivity extends Activity {
                 paint.setColor(color);
                 float x = left + step * i;
                 canvas.drawRect(x - step / 2, top, x + step / 2 + .5f, bottom, paint);
+            }
+            if (drawing.end() < count - 1) {
+                float endX = left + step * drawing.end();
+                paint.setColor(0xb0101c20);
+                canvas.drawRect(endX + step / 2, 0, getWidth(), getHeight(), paint);
+                paint.setColor(0xffffa53e);
+                canvas.drawRect(endX - dp(1.5f), 0, endX + dp(1.5f), getHeight(), paint);
             }
             paint.setColor(Color.WHITE);
             for (int key : corrections.keySet()) {

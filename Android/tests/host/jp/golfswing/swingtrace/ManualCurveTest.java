@@ -6,6 +6,7 @@ import java.util.HashSet;
 final class ManualCurveTest {
     public static void main(String[] args) {
         ManualCurve.smoothing = 0;
+        ManualCurve.maxGapSeconds = .5;
         var manual = new HashMap<Integer, Track.Point>();
         // Taps every 3 frames around the top of the swing, then one far away.
         manual.put(10, new Track.Point(.50f, .40f));
@@ -30,7 +31,10 @@ final class ManualCurveTest {
         }
         excluded.add(14);
         Track.Point[] cut = ManualCurve.curve(80, manual, excluded, 30);
-        if (cut[14] != null || cut[11] == null || cut[17] == null) throw new AssertionError("exclusion must split the curve");
+        if (cut[14] == null) throw new AssertionError("an excluded frame must not split the manual line");
+        ManualCurve.maxGapSeconds = Double.POSITIVE_INFINITY;
+        if (ManualCurve.curve(80, manual, excluded, 30)[40] == null) throw new AssertionError("join all must join far taps");
+        ManualCurve.maxGapSeconds = .5;
         System.out.println("Manual curve through taps: OK");
         smoothing();
         joinsAiLine();

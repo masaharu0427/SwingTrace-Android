@@ -11,8 +11,10 @@ import java.util.TreeMap;
  * does not form loops or overshoot between unevenly spaced points.
  */
 final class ManualCurve {
-    /** Manual points at most this far apart in time are joined. */
-    static final double MAX_GAP_SECONDS = .5;
+    /** Manual points at most this far apart in video time are joined (setting; infinite joins all). */
+    static volatile double maxGapSeconds = 1;
+    static final double[] GAP_CHOICES = {.5, 1, 2, Double.POSITIVE_INFINITY};
+    static final String[] GAP_LABELS = {"0.5秒以内", "1秒以内", "2秒以内", "すべてつなぐ"};
 
     /** Smoothing of the joined line: 0 none (passes through every tap), 1 weak, 2 medium, 3 strong. */
     static volatile int smoothing = 2;
@@ -24,7 +26,8 @@ final class ManualCurve {
 
     /** Largest frame gap joined at this frame rate. */
     static int maxGap(double fps) {
-        return Math.max(2, (int) Math.round(MAX_GAP_SECONDS * fps));
+        if (Double.isInfinite(maxGapSeconds)) return Integer.MAX_VALUE / 2;
+        return Math.max(2, (int) Math.round(maxGapSeconds * fps));
     }
 
     /** Replaces samples between joined manual points with points on the curve. */
@@ -155,7 +158,8 @@ final class ManualCurve {
 
     private static void anchor(TreeMap<Integer, Track.Point> added, TreeMap<Integer, Track.Point> keys,
                                Track.Sample[] ai, Set<Integer> excluded, int gap, int tap, int step) {
-        for (int j = tap + step, n = 1; n <= gap && j >= 0 && j < ai.length; j += step, n++) {
+        int reach = Math.min(gap, Integer.MAX_VALUE / 4);
+        for (int j = tap + step, n = 1; n <= reach && j >= 0 && j < ai.length; j += step, n++) {
             if (excluded.contains(j) || keys.containsKey(j)) return;
             if (!confident(ai[j])) continue;
             added.put(j, ai[j].point());
@@ -170,10 +174,9 @@ final class ManualCurve {
         return sample != null && sample.point() != null && sample.kind() == Track.Kind.HEAD && !sample.review();
     }
 
+    /** Taps are joined when close enough in time; excluded frames between them do not split the line. */
     private static boolean joined(int a, int b, int gap, Set<Integer> excluded) {
-        if (b - a > gap) return false;
-        for (int i = a + 1; i < b; i++) if (excluded.contains(i)) return false;
-        return true;
+        return b - a <= gap;
     }
 
     /** Point on the centripetal Catmull-Rom segment from p1 (u = 0) to p2 (u = 1). */
