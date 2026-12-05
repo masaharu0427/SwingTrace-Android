@@ -306,7 +306,7 @@ public final class MainActivity extends Activity {
                 button("1コマ ▶", false, () -> showFrame(frame + 1)));
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正できます。", 13, MUTED);
+        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正。0.5秒以内に打った点どうしは、AIを使わず点を通る曲線でつなぎます。", 13, MUTED);
         add(content, hint, 5);
         actions(content, button("このコマを除外", false, () -> {
             corrections.remove(frame);
@@ -813,7 +813,8 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshCorrections() {
-        samples = Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height);
+        samples = ManualCurve.fill(Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height),
+                corrections, excluded, clip.fps);
         updateDrawing();
         refreshReview();
     }
@@ -824,9 +825,16 @@ public final class MainActivity extends Activity {
         int end = endOverride >= 0 ? endOverride : samples.length - 1;
         Track.Sample[] displayed = Track.completeDownswing(samples, timing, split, end, clip.fps, clip.width, clip.height);
         displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
+        // Between manual taps close in time, draw the curve through the taps instead of the AI result.
+        displayed = ManualCurve.fill(displayed, corrections, excluded, clip.fps);
         boolean[] breaks = Track.segmentBreaks(displayed, clip.fps, clip.width, clip.height);
+        Track.Point[] manualCurve = ManualCurve.curve(displayed.length, corrections, excluded, clip.fps);
+        for (int i = 1; i < breaks.length; i++) {
+            if (manualCurve[i - 1] != null && manualCurve[i] != null) breaks[i] = false;
+        }
         Track.Point[] trace = TrajectoryFit.smooth(displayed, breaks, split, end, timing.lowPoint(),
                 clip.fps, clip.width, clip.height);
+        for (int i = 0; i < trace.length; i++) if (manualCurve[i] != null) trace[i] = manualCurve[i];
         drawing = new Track.Drawing(displayed, trace, breaks, split, end, shaft, style);
         saveSession();
     }
@@ -838,7 +846,8 @@ public final class MainActivity extends Activity {
                     && detections.get(frame).heads().get(0).label() == FrameTracking.TRACKED_LABEL
                     ? "コマ間追跡・要確認" : samples[frame].review() ? "AI検出・要確認" : "AI検出";
             case SHAFT -> "シャフトから推定";
-            case ESTIMATE, DOWNSWING_ESTIMATE -> "補間";
+            case ESTIMATE, DOWNSWING_ESTIMATE ->
+                    ManualCurve.covers(frame, samples.length, corrections, excluded, clip.fps) ? "手動の点を結んだ曲線" : "補間";
             case MISSING -> "未検出";
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
