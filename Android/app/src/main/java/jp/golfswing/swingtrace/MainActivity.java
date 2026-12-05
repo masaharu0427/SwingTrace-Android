@@ -95,6 +95,7 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         Detector.backgroundEnabled = getPreferences(MODE_PRIVATE).getBoolean(PREF_BACKGROUND, true);
+        aidMask = AidMask.decode(getPreferences(MODE_PRIVATE).getString(PREF_AID, ""));
         showEditor();
         // Only a fresh launch opens a shared video; a recreated activity keeps its session.
         Uri incoming = state == null ? incomingVideo(getIntent()) : null;
@@ -267,6 +268,58 @@ public final class MainActivity extends Activity {
         if (endOverride >= 0) rangeLimit.setText("描画終了を " + (endOverride + 1) + " コマ目に手動設定中");
     }
 
+    // Training aid area: the user paints over the aid's bars once; it is kept for later videos
+    // taken at the same place.
+    private static final String PREF_AID = "aid_mask";
+    private AidMask aidMask = new AidMask();
+    private boolean paintingAid;
+    private int aidBrush = 1;
+    private Button aidButton;
+    private LinearLayout aidPanel;
+
+    private void buildAidControls(LinearLayout content) {
+        aidButton = button("", false, () -> setPaintingAid(!paintingAid));
+        add(content, aidButton, 5);
+        aidPanel = column(0);
+        aidPanel.addView(label("練習器具のバーや支柱を指でなぞって赤く塗ってください。赤い所に出たヘッド候補は使わず、"
+                + "ヘッドが器具の前を通る間は前後からなめらかにつなぎます。2本指で拡大・移動できます。", 13, ACCENT));
+        Button brush = button("", false, null);
+        brush.setText("太さ  " + AidMask.BRUSH_LABELS[aidBrush]);
+        brush.setOnClickListener(v -> {
+            aidBrush = (aidBrush + 1) % AidMask.BRUSHES.length;
+            brush.setText("太さ  " + AidMask.BRUSH_LABELS[aidBrush]);
+        });
+        actions(aidPanel, brush, button("1本戻す", false, () -> {
+            if (!aidMask.strokes.isEmpty()) aidMask.strokes.remove(aidMask.strokes.size() - 1);
+            aidChanged();
+        }));
+        actions(aidPanel, button("すべて消す", false, () -> {
+            aidMask.strokes.clear();
+            aidChanged();
+        }), button("完了", true, () -> setPaintingAid(false)));
+        add(content, aidPanel, 4);
+        setPaintingAid(paintingAid);
+    }
+
+    private void setPaintingAid(boolean on) {
+        if (!on && paintingAid) {
+            getPreferences(MODE_PRIVATE).edit().putString(PREF_AID, aidMask.encode()).apply();
+            status.setText(aidMask.isEmpty() ? "器具の範囲を消しました。"
+                    : "器具の範囲を保存しました。同じ場所で撮った次の動画でも使います。");
+        }
+        if (on) shaftPlacement.cancel();
+        paintingAid = on;
+        if (aidButton != null) aidButton.setText(on ? "器具の範囲の指定を終える"
+                : aidMask.isEmpty() ? "練習器具の範囲を指定" : "練習器具の範囲を編集（設定済み）");
+        if (aidPanel != null) aidPanel.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (frameView != null) frameView.invalidate();
+    }
+
+    private void aidChanged() {
+        if (samples != null) refreshCorrections();
+        if (frameView != null) frameView.invalidate();
+    }
+
     private void buildReview(LinearLayout content) {
         counter = label("", 14, TEXT);
         add(content, counter, 2);
@@ -277,6 +330,7 @@ public final class MainActivity extends Activity {
         shaftHint = label("", 14, ACCENT);
         shaftHint.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(content, shaftHint, 3);
+        buildAidControls(content);
         frameView = new FrameView();
         int screen = getResources().getDisplayMetrics().heightPixels;
         int width = getResources().getDisplayMetrics().widthPixels - dp(32);
@@ -813,7 +867,10 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshCorrections() {
-        samples = Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height);
+        // Head candidates on the painted training aid are ignored; passages behind it are bridged.
+        samples = aidMask.bridge(Track.estimate(aidMask.apply(detections, clip.width, clip.height),
+                        corrections, excluded, clip.fps, clip.width, clip.height),
+                detections, clip.fps, clip.width, clip.height);
         updateDrawing();
         refreshReview();
     }
@@ -1253,7 +1310,7 @@ public final class MainActivity extends Activity {
         private Track.Point shaftAnchor;
         private final ScaleGestureDetector pinch;
         private final int touchSlop;
-        private boolean multiTouch, dragged, shaftGesture;
+        private boolean multiTouch, dragged, shaftGesture, paintGesture;
         private float downX, downY, previousX, previousY, scaleFocusX, scaleFocusY;
 
         FrameView() {
@@ -1319,6 +1376,7 @@ public final class MainActivity extends Activity {
                 lastDrawing = drawing;
             }
             Track.Shaft adjusted = shaftPlacement.draft();
+            drawAid(canvas);
             renderer.draw(canvas, rect, bitmapIndex, adjusted == null ? shaft : adjusted);
             if (adjusted != null && bitmapIndex == adjusted.start()) {
                 markShaftPoint(canvas, adjusted.first(), 0xff52e3ff);
@@ -1332,6 +1390,72 @@ public final class MainActivity extends Activity {
                 Track.Point first = shaftPlacement.first();
                 if (first != null) markShaftPoint(canvas, first, 0xff52e3ff);
             }
+        }
+
+        private final Paint aidPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        private void drawAid(Canvas canvas) {
+            if (aidMask.isEmpty()) return;
+            aidPaint.setStyle(Paint.Style.STROKE);
+            aidPaint.setStrokeCap(Paint.Cap.ROUND);
+            aidPaint.setStrokeJoin(Paint.Join.ROUND);
+            aidPaint.setColor(paintingAid ? 0x88ff4040 : 0x40ff4040);
+            float diagonal = (float) Math.hypot(rect.width(), rect.height());
+            for (AidMask.Stroke stroke : aidMask.strokes) {
+                aidPaint.setStrokeWidth(2 * stroke.radius() * diagonal);
+                var points = stroke.points();
+                if (points.size() == 1) {
+                    Track.Point p = points.get(0);
+                    canvas.drawPoint(rect.left + p.x() * rect.width(), rect.top + p.y() * rect.height(), aidPaint);
+                    continue;
+                }
+                android.graphics.Path path = new android.graphics.Path();
+                for (int i = 0; i < points.size(); i++) {
+                    Track.Point p = points.get(i);
+                    float px = rect.left + p.x() * rect.width(), py = rect.top + p.y() * rect.height();
+                    if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+                }
+                canvas.drawPath(path, aidPaint);
+            }
+        }
+
+        private java.util.List<Track.Point> aidStroke;
+
+        private boolean paintTouch(MotionEvent event) {
+            float x = event.getX(), y = event.getY();
+            Track.Point point = previewZoom.bounds().imagePoint(x, y).clip();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    aidStroke = new java.util.ArrayList<>();
+                    aidStroke.add(point);
+                    aidMask.strokes.add(new AidMask.Stroke(aidStroke, AidMask.BRUSHES[aidBrush]));
+                    getParent().requestDisallowInterceptTouchEvent(true);
+                    invalidate();
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    if (aidStroke == null) return true;
+                    Track.Point last = aidStroke.get(aidStroke.size() - 1);
+                    if (Math.hypot((point.x() - last.x()) * rect.width(), (point.y() - last.y()) * rect.height()) >= dp(3)) {
+                        aidStroke.add(point);
+                        invalidate();
+                    }
+                }
+                case MotionEvent.ACTION_UP -> {
+                    aidStroke = null;
+                    aidChanged();
+                }
+                case MotionEvent.ACTION_CANCEL -> cancelAidStroke();
+                default -> {}
+            }
+            return true;
+        }
+
+        private void cancelAidStroke() {
+            if (aidStroke == null) return;
+            var current = aidStroke;
+            aidStroke = null;
+            aidMask.strokes.removeIf(stroke -> stroke.points() == current);
+            invalidate();
         }
 
         private void markShaftPoint(Canvas canvas, Track.Point point, int color) {
@@ -1355,14 +1479,19 @@ public final class MainActivity extends Activity {
             float x = event.getX(), y = event.getY();
             if (action == MotionEvent.ACTION_DOWN) {
                 if (bitmapIndex != frame || !rect.contains(x, y)) return false;
-                multiTouch = dragged = shaftGesture = false;
+                multiTouch = dragged = shaftGesture = paintGesture = false;
                 downX = previousX = x;
                 downY = previousY = y;
                 if (previewZoom.enlarged()) getParent().requestDisallowInterceptTouchEvent(true);
-                if (shaftPlacement.active() || shaftPlacement.adjusting()) shaftGesture = adjustShaftTouch(event);
+                if (paintingAid) paintGesture = paintTouch(event);
+                else if (shaftPlacement.active() || shaftPlacement.adjusting()) shaftGesture = adjustShaftTouch(event);
             } else if (event.getPointerCount() > 1 && !multiTouch) {
                 multiTouch = true;
                 getParent().requestDisallowInterceptTouchEvent(true);
+                if (paintGesture) {
+                    cancelAidStroke(); // two fingers zoom instead of painting
+                    paintGesture = false;
+                }
                 if (shaftGesture) {
                     shaftPlacement.endDrag(shaft, false);
                     draggingShaft = placingShaft = shaftGesture = false;
@@ -1372,6 +1501,10 @@ public final class MainActivity extends Activity {
             pinch.onTouchEvent(event);
             if (multiTouch) return true;
             if (shaftGesture && action != MotionEvent.ACTION_DOWN) return adjustShaftTouch(event);
+            if (paintGesture) {
+                if (action != MotionEvent.ACTION_DOWN) paintTouch(event);
+                return true;
+            }
             if (action == MotionEvent.ACTION_MOVE) {
                 if (Math.hypot(x - downX, y - downY) > touchSlop) dragged = true;
                 if (dragged && previewZoom.enlarged()) {
@@ -1381,7 +1514,7 @@ public final class MainActivity extends Activity {
                 previousX = x;
                 previousY = y;
             } else if (action == MotionEvent.ACTION_UP && !dragged && bitmapIndex == frame && rect.contains(x, y)
-                    && !shaftPlacement.active() && !shaftPlacement.adjusting()) {
+                    && !shaftPlacement.active() && !shaftPlacement.adjusting() && !paintingAid) {
                 performClick();
                 onFramePoint(previewZoom.bounds().imagePoint(x, y));
             }
