@@ -93,6 +93,36 @@ final class AidMask {
         return out;
     }
 
+    /**
+     * Frames the user excluded (for example where the head was hidden behind the hands and the AI
+     * jumped to the gloves) are not left as a break: a run of excluded or missing frames of at most
+     * BRIDGE_SECONDS that contains an excluded frame is bridged smoothly from both sides.
+     */
+    static Track.Sample[] bridgeExcluded(Track.Sample[] samples, double fps) {
+        Track.Sample[] out = samples.clone();
+        int limit = Math.max(2, (int) Math.round(BRIDGE_SECONDS * fps));
+        for (int i = 0; i < samples.length; i++) {
+            if (samples[i].point() != null) continue;
+            int start = i;
+            boolean excluded = samples[i].kind() == Track.Kind.EXCLUDED;
+            while (i + 1 < samples.length && samples[i + 1].point() == null) {
+                i++;
+                excluded |= samples[i].kind() == Track.Kind.EXCLUDED;
+            }
+            int left = start - 1, right = i + 1;
+            if (!excluded || left < 0 || right >= samples.length || right - left - 1 > limit) continue;
+            Track.Point p1 = samples[left].point(), p2 = samples[right].point();
+            Track.Point p0 = outer(samples, left, -1), p3 = outer(samples, right, 1);
+            if (p0 == null) p0 = new Track.Point(2 * p1.x() - p2.x(), 2 * p1.y() - p2.y());
+            if (p3 == null) p3 = new Track.Point(2 * p2.x() - p1.x(), 2 * p2.y() - p1.y());
+            for (int f = left + 1; f < right; f++) {
+                out[f] = new Track.Sample(centripetal(p0, p1, p2, p3, (double) (f - left) / (right - left)).clip(),
+                        Track.Kind.ESTIMATE, true);
+            }
+        }
+        return out;
+    }
+
     private boolean behindAid(Track.Sample[] samples, List<Detector.Result> original, int left, int right,
                               int width, int height) {
         for (int f = left + 1; f < right && f < original.size(); f++) {

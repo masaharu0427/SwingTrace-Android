@@ -37,6 +37,18 @@ final class AidMaskTest {
         double after = worst(masked, truth, 15, 22);
         for (int i = 0; i < count; i++) if (masked[i].point() == null) throw new AssertionError("gap at " + i);
         if (!(after < .02 && after < before / 3)) throw new AssertionError("before " + before + " after " + after);
+        // Head hidden behind the hands: the AI jumps to the gloves; excluding those frames bridges them.
+        var gloves = new ArrayList<Detector.Result>(detections.size());
+        for (int i = 0; i < count; i++) {
+            Track.Point seen = i >= 25 && i <= 29 ? new Track.Point(.55f, .55f) : truth[i];
+            gloves.add(new Detector.Result(List.of(new Detector.Hit(seen.x(), seen.y(), .03f, .03f, .7f, 0)), null));
+        }
+        var hidden = new HashSet<Integer>(List.of(25, 26, 27, 28, 29));
+        Track.Sample[] bridged = AidMask.bridgeExcluded(
+                Track.estimate(gloves, new HashMap<>(), hidden, fps, width, height), fps);
+        double hiddenError = worst(bridged, truth, 25, 29);
+        if (!(hiddenError < .01)) throw new AssertionError("excluded frames not bridged: " + hiddenError);
+        System.out.printf("Excluded frames bridged: OK (worst error %.4f)%n", hiddenError);
         System.out.printf("Aid mask bridges the bar: OK (worst error %.3f -> %.3f)%n", before, after);
     }
 

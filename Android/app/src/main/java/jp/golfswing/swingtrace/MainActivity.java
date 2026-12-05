@@ -360,7 +360,7 @@ public final class MainActivity extends Activity {
                 button("1コマ ▶", false, () -> showFrame(frame + 1)));
         actions(content, button("前の要確認", false, () -> skipReview(-1)),
                 button("次の要確認", false, () -> skipReview(1)));
-        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正できます。", 13, MUTED);
+        TextView hint = label("2本指で拡大・縮小。タップでヘッド位置を修正。ヘッドが手元などに隠れて線が飛ぶコマは「このコマを除外」すると、前後からなめらかにつなぎます。", 13, MUTED);
         add(content, hint, 5);
         actions(content, button("このコマを除外", false, () -> {
             corrections.remove(frame);
@@ -868,9 +868,9 @@ public final class MainActivity extends Activity {
 
     private void refreshCorrections() {
         // Head candidates on the painted training aid are ignored; passages behind it are bridged.
-        samples = aidMask.bridge(Track.estimate(aidMask.apply(detections, clip.width, clip.height),
+        samples = AidMask.bridgeExcluded(aidMask.bridge(Track.estimate(aidMask.apply(detections, clip.width, clip.height),
                         corrections, excluded, clip.fps, clip.width, clip.height),
-                detections, clip.fps, clip.width, clip.height);
+                detections, clip.fps, clip.width, clip.height), clip.fps);
         updateDrawing();
         refreshReview();
     }
@@ -900,6 +900,7 @@ public final class MainActivity extends Activity {
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
         };
+        if (excluded.contains(frame)) state = drawing.samples()[frame].point() != null ? "除外（前後からつないでいます）" : "除外";
         counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state);
         updateShaftPrompt();
         if (frameView != null) frameView.invalidate();
