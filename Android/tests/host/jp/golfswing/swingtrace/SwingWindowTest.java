@@ -20,10 +20,10 @@ class SwingWindowTest {
         int frames = 15 * 60;
         var found = SwingWindow.locate(t, swing, 15, 60, frames);
         check(found.automatic(), "swing found");
-        check(Math.abs(found.range().first() - 6 * 60) <= 12, "start near 6 s: " + found.range());
-        check(Math.abs(found.range().last() - 11 * 60) <= 12, "end near 11 s: " + found.range());
+        check(Math.abs(found.range().first() - 4 * 60) <= 12, "start near 4 s: " + found.range());
+        check(Math.abs(found.range().last() - (int) (11.5 * 60)) <= 12, "end near 11.5 s: " + found.range());
         check(!SwingWindow.locate(t, walk, 15, 60, frames).automatic(), "no clear swing keeps the whole video");
-        check(!SwingWindow.locate(t, swing, 5, 60, 300).automatic(), "short video is analyzed whole");
+        check(!SwingWindow.locate(t, swing, 7.5, 60, 450).automatic(), "short video is analyzed whole");
         var range = SwingWindow.Range.clamp(-5, 2000, frames);
         check(range.whole(frames) && range.key(frames).isEmpty(), "whole range keeps old cache names");
         check(new SwingWindow.Range(10, 20).key(frames).equals("-range10-20"), "range cache name");

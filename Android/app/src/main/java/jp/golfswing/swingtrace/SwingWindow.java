@@ -9,12 +9,16 @@ package jp.golfswing.swingtrace;
  * it for the address and enough after it for the finish.
  */
 final class SwingWindow {
-    /** Seconds kept before the strongest motion: address, takeaway and backswing. */
-    static final double BEFORE_SECONDS = 3.0;
+    /**
+     * Seconds kept before the strongest motion: address, takeaway and backswing. A slow backswing
+     * with a pause at the top can take 3.5 s from takeaway to impact (1442.mp4), and the trace
+     * needs the still address before it, so this is generous.
+     */
+    static final double BEFORE_SECONDS = 5.0;
     /** Seconds kept after the strongest motion: follow-through and finish. */
-    static final double AFTER_SECONDS = 2.0;
+    static final double AFTER_SECONDS = 2.5;
     /** Videos up to this length are analyzed whole: a window would save little. */
-    static final double SHORT_VIDEO_SECONDS = 6.5;
+    static final double SHORT_VIDEO_SECONDS = 8.0;
     /** Motion at the very start and end is usually the phone being touched. */
     static final double EDGE_SECONDS = 0.4;
 
