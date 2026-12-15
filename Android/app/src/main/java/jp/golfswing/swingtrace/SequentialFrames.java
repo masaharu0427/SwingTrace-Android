@@ -180,22 +180,36 @@ final class SequentialFrames implements Clip.FrameReader {
         int greenU = full ? (wide ? 42 : hd ? 48 : 88) : (wide ? 48 : hd ? 55 : 100);
         int greenV = full ? (wide ? 146 : hd ? 120 : 183) : (wide ? 167 : hd ? 136 : 208);
         int blue = full ? (wide ? 482 : hd ? 475 : 454) : (wide ? 548 : hd ? 541 : 516);
-        int[] mapX = pixelMap.x, mapY = pixelMap.y;
-        boolean swapped = pixelMap.swapped;
+        PixelMap m = pixelMap;
+        boolean swapped = m.swapped;
+        int yr = y.row, yp = y.pixel, ur = u.row, up = u.pixel, vr = v.row, vp = v.pixel;
+        // Bilinear sampling of the source, as Bitmap.createScaledBitmap(..., true) did for the old
+        // reader. Plain point sampling made the frame-to-frame patch tracking drift.
         for (int row = 0, i = 0; row < height; row++) {
             for (int column = 0; column < width; column++, i++) {
-                int x = swapped ? mapX[row] : mapX[column];
-                int sy = swapped ? mapY[column] : mapY[row];
-                int luma = Math.max(0, (yb[sy * y.row + x * y.pixel] & 255) - offset) * yWeight + 128;
-                int cx = x >> 1, cy = sy >> 1;
-                int cb = (ub[cy * u.row + cx * u.pixel] & 255) - 128;
-                int cr = (vb[cy * v.row + cx * v.pixel] & 255) - 128;
+                int xa = swapped ? row : column, ya = swapped ? column : row;
+                int x0 = m.x0[xa], x1 = m.x1[xa], wx = m.wx[xa];
+                int y0 = m.y0[ya], y1 = m.y1[ya], wy = m.wy[ya];
+                int lumaValue = mix(yb[y0 * yr + x0 * yp] & 255, yb[y0 * yr + x1 * yp] & 255,
+                        yb[y1 * yr + x0 * yp] & 255, yb[y1 * yr + x1 * yp] & 255, wx, wy);
+                int cx0 = x0 >> 1, cx1 = x1 >> 1, cy0 = y0 >> 1, cy1 = y1 >> 1;
+                int cb = mix(ub[cy0 * ur + cx0 * up] & 255, ub[cy0 * ur + cx1 * up] & 255,
+                        ub[cy1 * ur + cx0 * up] & 255, ub[cy1 * ur + cx1 * up] & 255, wx, wy) - 128;
+                int cr = mix(vb[cy0 * vr + cx0 * vp] & 255, vb[cy0 * vr + cx1 * vp] & 255,
+                        vb[cy1 * vr + cx0 * vp] & 255, vb[cy1 * vr + cx1 * vp] & 255, wx, wy) - 128;
+                int luma = Math.max(0, lumaValue - offset) * yWeight + 128;
                 int r = clamp((luma + red * cr) >> 8);
                 int g = clamp((luma - greenU * cb - greenV * cr) >> 8);
                 int b = clamp((luma + blue * cb) >> 8);
                 target[i] = 0xff000000 | (r << 16) | (g << 8) | b;
             }
         }
+    }
+
+    /** Bilinear mix with weights in 1/256 steps. */
+    static int mix(int a, int b, int c, int d, int wx, int wy) {
+        int top = a * (256 - wx) + b * wx, bottom = c * (256 - wx) + d * wx;
+        return (top * (256 - wy) + bottom * wy + 32768) >> 16;
     }
 
     private static int clamp(int value) { return value < 0 ? 0 : value > 255 ? 255 : value; }
@@ -231,22 +245,31 @@ final class SequentialFrames implements Clip.FrameReader {
     static final class PixelMap {
         final Rect crop;
         final boolean swapped;
-        final int[] x, y;
+        /** Per source axis: the two neighbouring source pixels and the weight of the second (0..256). */
+        final int[] x0, x1, wx, y0, y1, wy;
 
         PixelMap(Rect crop, int width, int height, int rotation) {
             this.crop = new Rect(crop);
             swapped = rotation == 90 || rotation == 270;
-            x = axis(crop.left, crop.width(), swapped ? height : width, rotation == 180 || rotation == 270);
-            y = axis(crop.top, crop.height(), swapped ? width : height, rotation == 90 || rotation == 180);
+            int xs = swapped ? height : width, ys = swapped ? width : height;
+            x0 = new int[xs]; x1 = new int[xs]; wx = new int[xs];
+            y0 = new int[ys]; y1 = new int[ys]; wy = new int[ys];
+            axis(crop.left, crop.width(), xs, rotation == 180 || rotation == 270, x0, x1, wx);
+            axis(crop.top, crop.height(), ys, rotation == 90 || rotation == 180, y0, y1, wy);
         }
 
-        private static int[] axis(int start, int source, int target, boolean reversed) {
-            int[] map = new int[target];
+        static void axis(int start, int source, int target, boolean reversed, int[] first, int[] second, int[] weight) {
             for (int i = 0; i < target; i++) {
-                int cell = (2 * i + 1) * source / (2 * target);
-                map[i] = start + (reversed ? source - 1 - cell : cell);
+                // Pixel centres, as in Skia's bilinear filter.
+                double position = (i + .5) * source / target - .5;
+                if (reversed) position = source - 1 - position;
+                position = Math.max(0, Math.min(source - 1, position));
+                int low = (int) Math.floor(position);
+                int high = Math.min(source - 1, low + 1);
+                first[i] = start + low;
+                second[i] = start + high;
+                weight[i] = (int) Math.round((position - low) * 256);
             }
-            return map;
         }
     }
 
