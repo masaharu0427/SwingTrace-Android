@@ -45,6 +45,12 @@ final class Detector implements AutoCloseable {
      * ("計算方式") so both settings can be timed on the same phone.
      */
     static volatile boolean useXnnpack = false;
+    /**
+     * Use the INT8 (QDQ) model: about a quarter of the size and roughly twice as fast on a CPU.
+     * Made with Android/tools/quantize. Box positions match the float model closely; scores
+     * can differ by a few hundredths, so it stays a choice ("AIモデル").
+     */
+    static volatile boolean useInt8 = false;
     /** Which backend the last session used, shown after analysis. */
     static String backend = "CPU";
     static final Result NONE = new Result(List.of(), null);
@@ -65,11 +71,12 @@ final class Detector implements AutoCloseable {
 
     private static File installModel(Context context) throws Exception {
         // An APK asset may be compressed. Stream it once to an atomically created file.
-        File model = new File(context.getFilesDir(), "swingtrace-v1.onnx");
+        boolean int8 = useInt8;
+        File model = new File(context.getFilesDir(), int8 ? "swingtrace-int8-v1.onnx" : "swingtrace-v1.onnx");
         if (!model.isFile()) {
             File partial = File.createTempFile("swingtrace-model-", ".part", context.getFilesDir());
             try {
-                try (var source = context.getAssets().open("swingtrace.onnx");
+                try (var source = context.getAssets().open(int8 ? "swingtrace-int8.onnx" : "swingtrace.onnx");
                      var target = new java.io.FileOutputStream(partial)) {
                     byte[] buffer = new byte[128 * 1024];
                     for (int n; (n = source.read(buffer)) != -1;) target.write(buffer, 0, n);

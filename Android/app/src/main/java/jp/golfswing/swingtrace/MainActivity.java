@@ -76,6 +76,7 @@ public final class MainActivity extends Activity {
     private String rangeNote = "";
     // v2: the 1.0.28 default (XNNPACK) was slower on Pixel, so the saved choice starts over at the CPU.
     private static final String PREF_XNNPACK_V2 = "use_xnnpack_v2";
+    private static final String PREF_INT8 = "use_int8";
     private boolean busy;
     private volatile boolean cancelling;
     private volatile boolean destroyed;
@@ -100,6 +101,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Detector.useXnnpack = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_XNNPACK_V2, false);
+        Detector.useInt8 = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_INT8, false);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
@@ -201,6 +203,7 @@ public final class MainActivity extends Activity {
             if (!busy) buildRangeLimit(content);
             add(content, button("追跡モード  " + MODE_LABELS[mode], false, this::chooseMode), 6);
             add(content, button("解析範囲  " + rangeSummary(), false, this::chooseRange), 5);
+            add(content, button("AIモデル  " + (Detector.useInt8 ? "軽量（INT8・試験）" : "標準"), false, this::chooseModel), 5);
             add(content, button("計算方式  " + (Detector.useXnnpack ? "XNNPACK（試験）" : "標準CPU"),
                     false, this::chooseCompute), 5);
             if (samples == null) {
@@ -338,7 +341,7 @@ public final class MainActivity extends Activity {
         if (clip == null || cache == null) return false;
         SwingWindow.Range range = knownRange();
         if (range == null) return false;
-        String key = range.key(clip.frameCount);
+        String key = cacheSuffix(range, clip.frameCount);
         return mode == HYBRID_MODE ? cache.hasHybridCheckpoint(clip.frameCount, key)
                 : cache.hasCheckpoint(MODES[mode], mode != COMPATIBLE_MODE, clip.frameCount, key);
     }
@@ -562,6 +565,23 @@ public final class MainActivity extends Activity {
                 }).show();
     }
 
+    /** Cache names: the range, and the model, so saved detections of the two models never mix. */
+    private static String cacheSuffix(SwingWindow.Range range, int frameCount) {
+        return range.key(frameCount) + (Detector.useInt8 ? "-int8" : "");
+    }
+
+    private void chooseModel() {
+        String[] labels = {"標準（従来のモデル）", "軽量（INT8・約2倍速の試験版）"};
+        new AlertDialog.Builder(this).setTitle("AIモデル")
+                .setSingleChoiceItems(labels, Detector.useInt8 ? 1 : 0, (dialog, choice) -> {
+                    Detector.useInt8 = choice == 1;
+                    getSharedPreferences("settings", MODE_PRIVATE).edit()
+                            .putBoolean(PREF_INT8, Detector.useInt8).apply();
+                    dialog.dismiss();
+                    showEditor();
+                }).setNegativeButton("閉じる", null).show();
+    }
+
     private void chooseCompute() {
         String[] labels = {"XNNPACK（試験）", "標準CPU（おすすめ）"};
         new AlertDialog.Builder(this).setTitle("計算方式")
@@ -591,7 +611,7 @@ public final class MainActivity extends Activity {
         boolean hybrid = mode == HYBRID_MODE;
         SwingWindow.Range known = knownRange();
         boolean resumeCompatible = storage != null && known != null
-                && storage.hasCheckpoint(size, false, input.frameCount, known.key(input.frameCount));
+                && storage.hasCheckpoint(size, false, input.frameCount, cacheSuffix(known, input.frameCount));
         boolean useSequentialReader = mode != COMPATIBLE_MODE && !resumeCompatible;
         String knownNote = known == null ? "" : rangeMode != RANGE_AUTO ? RANGE_LABELS[rangeMode]
                 : rangeNote.isEmpty() ? "前回判定したスイング部分" : rangeNote;
@@ -647,7 +667,8 @@ public final class MainActivity extends Activity {
             operation += String.format(Locale.JAPAN,
                     "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d / 計算方式 %s%s",
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
-                    readNanos / 1e9, Detector.THREADS, Detector.backend, secondPass ? " / 標準追跡へ切替あり" : "");
+                    readNanos / 1e9, Detector.THREADS,
+                    Detector.backend + (Detector.useInt8 ? " / AIモデル 軽量INT8" : " / AIモデル 標準"), secondPass ? " / 標準追跡へ切替あり" : "");
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
@@ -763,7 +784,7 @@ public final class MainActivity extends Activity {
     private List<Detector.Result> scanHybrid(Clip input, DetectionCache storage, Detector detector,
                                              SwingWindow.Range range) throws Exception {
         int total = input.frameCount;
-        String key = FrameTracking.CACHE_KEY + range.key(total);
+        String key = FrameTracking.CACHE_KEY + cacheSuffix(range, total);
         var results = storage == null ? new ArrayList<Detector.Result>(total) : storage.load(key, total);
         if (results.size() == total) return results;
         // Frames before the swing range are skipped: the detector never sees them.
@@ -858,7 +879,7 @@ public final class MainActivity extends Activity {
                                        boolean sequential, boolean adaptive, Repair repair,
                                        SwingWindow.Range range) throws Exception {
         String key = (repair == null ? DetectionCache.scanKey(size, sequential, adaptive)
-                : "scan-v2-" + size + "-compat-repair-" + repair.source) + range.key(input.frameCount);
+                : "scan-v2-" + size + "-compat-repair-" + repair.source) + cacheSuffix(range, input.frameCount);
         var results = storage == null ? new ArrayList<Detector.Result>(input.frameCount) : storage.load(key, input.frameCount);
         int start = results.size();
         if (start == input.frameCount) return results;
