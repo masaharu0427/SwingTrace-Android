@@ -9,7 +9,8 @@ on:
       - '.github/workflows/quantize-model.yml'
 
 permissions:
-  contents: read
+  # Writes the generated models to the separate 'quantize-files' branch (never main).
+  contents: write
 
 jobs:
   quantize:
@@ -24,11 +25,13 @@ jobs:
         run: pip install onnxruntime==1.23.2 onnx==1.19.1 numpy
       - name: Quantize
         run: python Android/tools/quantize/quantize.py out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: quantize-output
-          path: |
-            out/*.onnx
-            out/*.json
-            out/*.txt
-          retention-days: 7
+      - name: Publish to the quantize-files branch
+        run: |
+          mkdir publish && cp out/*.json out/*.txt publish/ 2>/dev/null || true
+          for f in calibrate.onnx swingtrace-int8.onnx; do [ -f out/$f ] && cp out/$f publish/; done
+          cd publish
+          git init -q -b quantize-files
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A && git commit -qm "Quantization output from ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" quantize-files
