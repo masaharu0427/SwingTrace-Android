@@ -101,7 +101,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         Detector.useXnnpack = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_XNNPACK_V2, false);
-        Detector.useInt8 = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_INT8, false);
+        Detector.useInt8 = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_INT8, true);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
@@ -203,7 +203,7 @@ public final class MainActivity extends Activity {
             if (!busy) buildRangeLimit(content);
             add(content, button("追跡モード  " + MODE_LABELS[mode], false, this::chooseMode), 6);
             add(content, button("解析範囲  " + rangeSummary(), false, this::chooseRange), 5);
-            add(content, button("AIモデル  " + (Detector.useInt8 ? "軽量（INT8・試験）" : "標準"), false, this::chooseModel), 5);
+            add(content, button("AIモデル  " + (Detector.useInt8 ? "軽量（INT8）" : "標準"), false, this::chooseModel), 5);
             add(content, button("計算方式  " + (Detector.useXnnpack ? "XNNPACK（試験）" : "標準CPU"),
                     false, this::chooseCompute), 5);
             if (samples == null) {
@@ -571,7 +571,7 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseModel() {
-        String[] labels = {"標準（従来のモデル）", "軽量（INT8・約2倍速の試験版）"};
+        String[] labels = {"標準（従来のモデル）", "軽量（INT8・おすすめ）"};
         new AlertDialog.Builder(this).setTitle("AIモデル")
                 .setSingleChoiceItems(labels, Detector.useInt8 ? 1 : 0, (dialog, choice) -> {
                     Detector.useInt8 = choice == 1;

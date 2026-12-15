@@ -48,9 +48,9 @@ final class Detector implements AutoCloseable {
     /**
      * Use the INT8 (QDQ) model: about a quarter of the size and roughly twice as fast on a CPU.
      * Made with Android/tools/quantize. Box positions match the float model closely; scores
-     * can differ by a few hundredths, so it stays a choice ("AIモデル").
+     * can differ by a few hundredths; the float model stays available ("AIモデル").
      */
-    static volatile boolean useInt8 = false;
+    static volatile boolean useInt8 = true;
     /** Which backend the last session used, shown after analysis. */
     static String backend = "CPU";
     static final Result NONE = new Result(List.of(), null);
