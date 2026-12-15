@@ -68,6 +68,13 @@ public final class MainActivity extends Activity {
     private final ShaftPlacement shaftPlacement = new ShaftPlacement();
     private Track.Style style = new Track.Style(BLUE, RED, 4);
     private int mode = HYBRID_MODE, frame, splitOverride = -1, endOverride = -1;
+    // Analysis range. RANGE_AUTO finds the swing from motion; the result is kept in analyzedRange.
+    private static final int RANGE_AUTO = 0, RANGE_WHOLE = 1, RANGE_MANUAL = 2;
+    private static final String[] RANGE_LABELS = {"自動（スイング部分のみ）", "動画全体", "時間を指定"};
+    private int rangeMode = RANGE_AUTO, rangeStartMs = -1, rangeEndMs = -1;
+    private SwingWindow.Range analyzedRange;
+    private String rangeNote = "";
+    private static final String PREF_XNNPACK = "use_xnnpack";
     private boolean busy;
     private volatile boolean cancelling;
     private volatile boolean destroyed;
@@ -91,6 +98,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        Detector.useXnnpack = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_XNNPACK, true);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
@@ -119,6 +127,11 @@ public final class MainActivity extends Activity {
             clipName = saved.name();
             mode = Math.max(0, Math.min(MODES.length - 1, saved.mode()));
             style = saved.style();
+            rangeMode = Math.max(0, Math.min(RANGE_LABELS.length - 1, saved.rangeMode()));
+            rangeStartMs = saved.rangeStartMs();
+            rangeEndMs = saved.rangeEndMs();
+            analyzedRange = saved.analyzedFirst() >= 0 && saved.analyzedLast() >= saved.analyzedFirst()
+                    ? SwingWindow.Range.clamp(saved.analyzedFirst(), saved.analyzedLast(), clip.frameCount) : null;
             int limit = clip.frameCount - 1;
             frame = Math.min(limit, Math.max(0, saved.frame()));
             if (restored.results.size() == clip.frameCount) {
@@ -147,7 +160,9 @@ public final class MainActivity extends Activity {
         if (clip == null || sessionId == null) return false;
         try {
             var saved = new SessionState(sessionId, clip.uri.toString(), clipName, mode, frame,
-                    splitOverride, endOverride, style, shaft, corrections, excluded);
+                    splitOverride, endOverride, style, shaft, corrections, excluded,
+                    rangeMode, rangeStartMs, rangeEndMs,
+                    analyzedRange == null ? -1 : analyzedRange.first(), analyzedRange == null ? -1 : analyzedRange.last());
             var editor = getPreferences(MODE_PRIVATE).edit().putString(PREF_SESSION, saved.encode());
             if (immediately) return editor.commit();
             editor.apply();
@@ -184,6 +199,9 @@ public final class MainActivity extends Activity {
                     clip.durationMs / 1000.0, clip.fps, clip.width, clip.height), 13, MUTED), 2);
             if (!busy) buildRangeLimit(content);
             add(content, button("追跡モード  " + MODE_LABELS[mode], false, this::chooseMode), 6);
+            add(content, button("解析範囲  " + rangeSummary(), false, this::chooseRange), 5);
+            add(content, button("計算方式  " + (Detector.useXnnpack ? "XNNPACK（高速化を試す）" : "標準CPU"),
+                    false, this::chooseCompute), 5);
             if (samples == null) {
                 String action = canResumeAnalysis() ? "解析を再開する" : "自動追跡する";
                 add(content, button(action, true, this::analyze), 5);
@@ -317,8 +335,11 @@ public final class MainActivity extends Activity {
 
     private boolean canResumeAnalysis() {
         if (clip == null || cache == null) return false;
-        return mode == HYBRID_MODE ? cache.hasHybridCheckpoint(clip.frameCount)
-                : cache.hasCheckpoint(MODES[mode], mode != COMPATIBLE_MODE, clip.frameCount);
+        SwingWindow.Range range = knownRange();
+        if (range == null) return false;
+        String key = range.key(clip.frameCount);
+        return mode == HYBRID_MODE ? cache.hasHybridCheckpoint(clip.frameCount, key)
+                : cache.hasCheckpoint(MODES[mode], mode != COMPATIBLE_MODE, clip.frameCount, key);
     }
 
     private void confirmEndSession() {
@@ -346,6 +367,8 @@ public final class MainActivity extends Activity {
         clip = null;
         cache = null;
         sessionId = null;
+        analyzedRange = null;
+        rangeNote = "";
         clipName = "";
         operation = "動画を選ぶと新しい解析を始められます。";
         showEditor();
@@ -392,6 +415,10 @@ public final class MainActivity extends Activity {
             clip = selected;
             clipName = displayName(uri);
             resetVideoEdits();
+            analyzedRange = null;
+            rangeNote = "";
+            rangeStartMs = rangeEndMs = -1;
+            if (rangeMode == RANGE_MANUAL) rangeMode = RANGE_AUTO;
             operation = "";
             boolean saved = saveSession(true);
             if (saved) discardPrevious(oldCache, uri.equals(previous) ? null : previous);
@@ -405,6 +432,145 @@ public final class MainActivity extends Activity {
             if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0);
         } catch (RuntimeException ignored) {}
         return "選択した動画";
+    }
+
+    /** The range to analyze when it is already known; null when the automatic search still has to run. */
+    private SwingWindow.Range knownRange() {
+        if (clip == null) return null;
+        int total = clip.frameCount;
+        if (rangeMode == RANGE_WHOLE) return SwingWindow.Range.all(total);
+        if (rangeMode == RANGE_MANUAL && rangeStartMs >= 0 && rangeEndMs > rangeStartMs) {
+            return SwingWindow.Range.clamp((int) Math.floor(rangeStartMs * clip.fps / 1000.0),
+                    (int) Math.ceil(rangeEndMs * clip.fps / 1000.0), total);
+        }
+        if (rangeMode == RANGE_MANUAL) return SwingWindow.Range.all(total);
+        return analyzedRange;
+    }
+
+    private SwingWindow.Found findSwing(Clip input) throws Exception {
+        try {
+            return MotionScan.find(input, percent -> updateProgress("スイングの位置を探しています…", percent));
+        } catch (InterruptedException cancelled) {
+            throw cancelled;
+        } catch (Exception failure) {
+            android.util.Log.w("SwingTrace", "Motion scan failed", failure);
+            return new SwingWindow.Found(SwingWindow.Range.all(input.frameCount), false,
+                    "スイング位置を判定できなかったため全体を解析");
+        }
+    }
+
+    private String rangeSummary() {
+        if (rangeMode == RANGE_MANUAL && rangeStartMs >= 0 && rangeEndMs > rangeStartMs) {
+            return String.format(Locale.JAPAN, "%.1f〜%.1f秒", rangeStartMs / 1000.0, rangeEndMs / 1000.0);
+        }
+        if (rangeMode == RANGE_AUTO && analyzedRange != null && clip != null) {
+            return String.format(Locale.JAPAN, "自動 %.1f〜%.1f秒", clip.time(analyzedRange.first()) / 1e6,
+                    clip.time(analyzedRange.last()) / 1e6);
+        }
+        return RANGE_LABELS[rangeMode];
+    }
+
+    private void chooseRange() {
+        if (clip == null) return;
+        new AlertDialog.Builder(this).setTitle("解析範囲")
+                .setSingleChoiceItems(RANGE_LABELS, rangeMode, (dialog, choice) -> {
+                    dialog.dismiss();
+                    if (choice == RANGE_MANUAL) {
+                        editManualRange();
+                        return;
+                    }
+                    if (choice != rangeMode || choice == RANGE_AUTO) analyzedRange = null;
+                    rangeMode = choice;
+                    saveSession();
+                    showEditor();
+                }).setNegativeButton("閉じる", null).show();
+    }
+
+    private void editManualRange() {
+        int steps = (int) Math.max(1, clip.durationMs / 100);
+        int startStep = rangeStartMs >= 0 ? rangeStartMs / 100
+                : analyzedRange != null ? (int) (clip.time(analyzedRange.first()) / 100_000) : 0;
+        int endStep = rangeEndMs > 0 ? rangeEndMs / 100
+                : analyzedRange != null ? (int) (clip.time(analyzedRange.last()) / 100_000) : steps;
+        LinearLayout panel = column(12);
+        android.widget.ImageView thumb = new android.widget.ImageView(this);
+        thumb.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        thumb.setBackgroundColor(Color.BLACK);
+        panel.addView(thumb, new LinearLayout.LayoutParams(-1, dp(200)));
+        TextView startLabel = label("", 14, TEXT), endLabel = label("", 14, TEXT);
+        SeekBar startBar = new SeekBar(this), endBar = new SeekBar(this);
+        startBar.setMax(steps);
+        endBar.setMax(steps);
+        startBar.setProgress(Math.min(steps, Math.max(0, startStep)));
+        endBar.setProgress(Math.min(steps, Math.max(0, endStep)));
+        add(panel, startLabel, 8);
+        add(panel, startBar, 2);
+        add(panel, endLabel, 8);
+        add(panel, endBar, 2);
+        add(panel, label("アドレスの少し前から、フィニッシュまでを入れてください。", 13, MUTED), 8);
+        var retriever = new java.util.concurrent.atomic.AtomicReference<android.media.MediaMetadataRetriever>();
+        var request = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.IntConsumer preview = step -> {
+            int id = request.incrementAndGet();
+            frameWorker.submit(() -> {
+                if (id != request.get()) return;
+                try {
+                    if (retriever.get() == null) retriever.set(clip.open());
+                    Bitmap image = retriever.get().getScaledFrameAtTime(Math.min(step * 100_000L, clip.durationMs * 1000 - 1),
+                            android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 360);
+                    runOnUiThread(() -> { if (id == request.get() && image != null) thumb.setImageBitmap(image); });
+                } catch (RuntimeException ignored) {
+                    // The preview is only a guide; the range still works without it.
+                }
+            });
+        };
+        Runnable labels = () -> {
+            startLabel.setText(String.format(Locale.JAPAN, "開始  %.1f秒", startBar.getProgress() / 10.0));
+            endLabel.setText(String.format(Locale.JAPAN, "終了  %.1f秒", endBar.getProgress() / 10.0));
+        };
+        SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) { labels.run(); }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) { preview.accept(bar.getProgress()); }
+        };
+        startBar.setOnSeekBarChangeListener(listener);
+        endBar.setOnSeekBarChangeListener(listener);
+        labels.run();
+        preview.accept(startBar.getProgress());
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        new AlertDialog.Builder(this).setTitle("解析する時間を指定").setView(scroll)
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("決定", (dialog, which) -> {
+                    int a = Math.min(startBar.getProgress(), endBar.getProgress());
+                    int b = Math.max(startBar.getProgress(), endBar.getProgress());
+                    if (b - a < 10) b = Math.min(steps, a + 10);
+                    rangeMode = RANGE_MANUAL;
+                    rangeStartMs = a * 100;
+                    rangeEndMs = b * 100;
+                    analyzedRange = null;
+                    saveSession();
+                    showEditor();
+                })
+                .setOnDismissListener(dialog -> {
+                    request.incrementAndGet();
+                    frameWorker.submit(() -> {
+                        var open = retriever.getAndSet(null);
+                        if (open != null) try { open.close(); } catch (Exception ignored) {}
+                    });
+                }).show();
+    }
+
+    private void chooseCompute() {
+        String[] labels = {"XNNPACK（高速化を試す）", "標準CPU（従来の方式）"};
+        new AlertDialog.Builder(this).setTitle("計算方式")
+                .setSingleChoiceItems(labels, Detector.useXnnpack ? 0 : 1, (dialog, choice) -> {
+                    Detector.useXnnpack = choice == 0;
+                    getSharedPreferences("settings", MODE_PRIVATE).edit()
+                            .putBoolean(PREF_XNNPACK, Detector.useXnnpack).apply();
+                    dialog.dismiss();
+                    showEditor();
+                }).setNegativeButton("閉じる", null).show();
     }
 
     private void chooseMode() {
@@ -422,22 +588,33 @@ public final class MainActivity extends Activity {
         DetectionCache storage = cache;
         int size = MODES[mode];
         boolean hybrid = mode == HYBRID_MODE;
-        boolean resumeCompatible = storage != null && storage.hasCheckpoint(size, false, input.frameCount);
+        SwingWindow.Range known = knownRange();
+        boolean resumeCompatible = storage != null && known != null
+                && storage.hasCheckpoint(size, false, input.frameCount, known.key(input.frameCount));
         boolean useSequentialReader = mode != COMPATIBLE_MODE && !resumeCompatible;
+        String knownNote = known == null ? "" : rangeMode != RANGE_AUTO ? RANGE_LABELS[rangeMode]
+                : rangeNote.isEmpty() ? "前回判定したスイング部分" : rangeNote;
         long started = android.os.SystemClock.elapsedRealtime();
-        runJob("SwingTraceモデルを読み込んでいます…", () -> {
+        runJob(known == null ? "スイングの位置を探しています…" : "SwingTraceモデルを読み込んでいます…", () -> {
             Detector.resetStats();
             readNanos = 0;
             secondPass = false;
             segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = 0;
             FrameTracking.resetStats();
-            Analysis analysis = hybrid ? analyzeHybrid(input, storage)
-                    : new Analysis(analyzeClip(input, storage, size, useSequentialReader), false);
+            SwingWindow.Found window = known != null ? new SwingWindow.Found(known, false, knownNote)
+                    : findSwing(input);
+            VideoOutput.checkCancelled();
+            SwingWindow.Range range = window.range();
+            updateProgress("SwingTraceモデルを読み込んでいます…", 0);
+            Analysis analysis = hybrid ? analyzeHybrid(input, storage, range)
+                    : new Analysis(analyzeClip(input, storage, size, useSequentialReader, range), false);
             VideoOutput.checkCancelled();
             if (saveResults(storage, "result", input.frameCount, analysis.results)) storage.clear(true);
-            return analysis;
+            return new Analysis(analysis.results, analysis.standardFallback, window);
         }, found -> {
             detections = found.results;
+            analyzedRange = found.window.range();
+            rangeNote = found.window.note();
             corrections.clear();
             excluded.clear();
             splitOverride = -1;
@@ -462,6 +639,10 @@ public final class MainActivity extends Activity {
             if (found.standardFallback) operation = "標準追跡（互換読み込み）に切替  ·  " + operation;
             long seconds = Math.round((android.os.SystemClock.elapsedRealtime() - started) / 1000.0);
             operation += String.format(Locale.JAPAN, "  ·  今回の処理 %d分%02d秒", seconds / 60, seconds % 60);
+            SwingWindow.Range used = found.window.range();
+            operation += String.format(Locale.JAPAN, "\n解析範囲 %.1f〜%.1f秒（%d / %d コマ）  ·  %s",
+                    input.time(used.first()) / 1e6, input.time(used.last()) / 1e6,
+                    used.length(), input.frameCount, found.window.note());
             operation += String.format(Locale.JAPAN,
                     "\nAI推論 %d回 %.1f秒（前処理 %.1f秒） / 動画の読み込み %.1f秒 / スレッド数 %d / 計算方式 %s%s",
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
@@ -483,16 +664,16 @@ public final class MainActivity extends Activity {
     }
 
     private List<Detector.Result> analyzeClip(Clip input, DetectionCache storage, int size,
-                                              boolean useSequentialReader) throws Exception {
+                                              boolean useSequentialReader, SwingWindow.Range range) throws Exception {
         try (Detector detector = new Detector(this)) {
             List<Detector.Result> detected;
             boolean sequential = useSequentialReader;
             try {
-                detected = scan(input, storage, detector, size, sequential, true, null);
+                detected = scan(input, storage, detector, size, sequential, true, null, range);
             } catch (Clip.SequentialReadFailure retry) {
                 VideoOutput.checkCancelled();
                 updateProgress("互換モードでコマを読み込んでいます…", 0);
-                detected = scan(input, storage, detector, size, false, true, null);
+                detected = scan(input, storage, detector, size, false, true, null, range);
                 sequential = false;
             }
             Track.Quality quality = traceQuality(input, detected);
@@ -503,7 +684,7 @@ public final class MainActivity extends Activity {
                 int retrySize = sequential ? Math.max(size, 640) : size < 640 ? 640 : 896;
                 Repair repair = planRepair(input, detected, size, sequential);
                 if (repair != null) {
-                    List<Detector.Result> repaired = scan(input, storage, detector, retrySize, false, false, repair);
+                    List<Detector.Result> repaired = scan(input, storage, detector, retrySize, false, false, repair, range);
                     Track.Quality repairedQuality = traceQuality(input, repaired);
                     if (repairedQuality.usable(input.width, input.height)) return repaired;
                     if (repairedQuality.betterThan(quality)) {
@@ -511,7 +692,7 @@ public final class MainActivity extends Activity {
                         quality = repairedQuality;
                     }
                 }
-                List<Detector.Result> retried = scan(input, storage, detector, retrySize, false, false, null);
+                List<Detector.Result> retried = scan(input, storage, detector, retrySize, false, false, null, range);
                 Track.Quality retryQuality = traceQuality(input, retried);
                 return retryQuality.betterThan(quality) ? retried : detected;
             } catch (InterruptedException cancelled) {
@@ -523,12 +704,14 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private record Analysis(List<Detector.Result> results, boolean standardFallback) {}
+    private record Analysis(List<Detector.Result> results, boolean standardFallback, SwingWindow.Found window) {
+        Analysis(List<Detector.Result> results, boolean standardFallback) { this(results, standardFallback, null); }
+    }
 
-    private Analysis analyzeHybrid(Clip input, DetectionCache storage) throws Exception {
+    private Analysis analyzeHybrid(Clip input, DetectionCache storage, SwingWindow.Range range) throws Exception {
         List<Detector.Result> quick;
         try (Detector detector = new Detector(this)) {
-            quick = scanHybrid(input, storage, detector);
+            quick = scanHybrid(input, storage, detector, range);
             if (traceQuality(input, quick).hasTrace(input.width, input.height)) {
                 return new Analysis(recoverImpact(input, detector, quick), false);
             }
@@ -537,7 +720,7 @@ public final class MainActivity extends Activity {
         VideoOutput.checkCancelled();
         secondPass = true;
         updateProgress("時短追跡で線が見つからなかったため、標準追跡で再確認しています…", 0);
-        List<Detector.Result> standard = analyzeClip(input, storage, 640, false);
+        List<Detector.Result> standard = analyzeClip(input, storage, 640, false, range);
         if (!traceQuality(input, standard).hasTrace(input.width, input.height)) {
             if (storage != null) storage.clear(true);
             throw new java.io.IOException("クラブヘッドの連続した軌道を検出できませんでした。");
@@ -576,69 +759,78 @@ public final class MainActivity extends Activity {
                 && candidate[revised.lowPoint()].point().y() > previousLow ? repaired : results;
     }
 
-    private List<Detector.Result> scanHybrid(Clip input, DetectionCache storage, Detector detector) throws Exception {
-        String key = FrameTracking.CACHE_KEY;
+    private List<Detector.Result> scanHybrid(Clip input, DetectionCache storage, Detector detector,
+                                             SwingWindow.Range range) throws Exception {
         int total = input.frameCount;
+        String key = FrameTracking.CACHE_KEY + range.key(total);
         var results = storage == null ? new ArrayList<Detector.Result>(total) : storage.load(key, total);
         if (results.size() == total) return results;
-        int first = Math.max(0, results.size() - 1);
+        // Frames before the swing range are skipped: the detector never sees them.
+        while (results.size() < range.first()) results.add(Detector.NONE);
+        int first = Math.max(range.first(), results.size() - 1);
         int stride = Math.max(3, Math.min(10, (int) Math.round(input.fps / 6)));
         long savedAt = android.os.SystemClock.elapsedRealtime();
-        try (var reader = new BatchedFrames(input, true)) {
-            long firstReadStart = System.nanoTime();
-            Bitmap initial = reader.frame(first);
-            readNanos += System.nanoTime() - firstReadStart;
-            FrameTracking.Gray previous;
-            try {
-                if (results.isEmpty()) results.add(FrameTracking.anchor(detector, initial, false));
-                previous = FrameTracking.Gray.from(initial);
-            } finally {
-                initial.recycle();
-            }
-            for (int left = first; left < total - 1;) {
-                int right = Math.min(left + stride, total - 1);
-                var images = new Bitmap[right - left + 1];
-                var gray = new FrameTracking.Gray[images.length];
-                gray[0] = previous;
+        if (first < range.last() || results.size() <= range.last()) {
+            try (var reader = new BatchedFrames(input, true)) {
+                long firstReadStart = System.nanoTime();
+                Bitmap initial = reader.frame(first);
+                readNanos += System.nanoTime() - firstReadStart;
+                FrameTracking.Gray previous;
                 try {
-                    for (int offset = 1; offset < images.length; offset++) {
-                        VideoOutput.checkCancelled();
-                        long frameReadStart = System.nanoTime();
-                        Bitmap frame = reader.frame(left + offset);
-                        readNanos += System.nanoTime() - frameReadStart;
-                        images[offset] = frame;
-                        gray[offset] = FrameTracking.Gray.from(frame);
-                    }
-                    int inferencesBefore = Detector.inferences;
-                    Detector.Result end = FrameTracking.anchor(detector, images[images.length - 1], false);
-                    anchorCalls++;
-                    anchorInferences += Detector.inferences - inferencesBefore;
-                    int middleBefore = middleCalls;
-                    Detector.Result[] tracked = FrameTracking.between(gray, results.get(left), end, index -> {
-                        int before = Detector.inferences;
-                        Detector.Result found = FrameTracking.anchor(detector, images[index], true);
-                        middleCalls++;
-                        middleInferences += Detector.inferences - before;
-                        return found;
-                    });
-                    segments++;
-                    if (middleCalls > middleBefore) failedSegments++;
-                    for (int i = 1; i < tracked.length; i++) results.add(tracked[i]);
+                    if (results.size() == first) results.add(FrameTracking.anchor(detector, initial, false));
+                    previous = FrameTracking.Gray.from(initial);
                 } finally {
-                    for (Bitmap bitmap : images) if (bitmap != null) bitmap.recycle();
+                    initial.recycle();
                 }
-                previous = gray[gray.length - 1];
-                left = right;
-                long now = android.os.SystemClock.elapsedRealtime();
-                if (now - savedAt >= 7_000 || right + 1 == total) {
-                    saveResults(storage, key, total, results);
-                    savedAt = now;
+                for (int left = first; left < range.last();) {
+                    int right = Math.min(left + stride, range.last());
+                    var images = new Bitmap[right - left + 1];
+                    var gray = new FrameTracking.Gray[images.length];
+                    gray[0] = previous;
+                    try {
+                        for (int offset = 1; offset < images.length; offset++) {
+                            VideoOutput.checkCancelled();
+                            long frameReadStart = System.nanoTime();
+                            Bitmap frame = reader.frame(left + offset);
+                            readNanos += System.nanoTime() - frameReadStart;
+                            images[offset] = frame;
+                            gray[offset] = FrameTracking.Gray.from(frame);
+                        }
+                        int inferencesBefore = Detector.inferences;
+                        Detector.Result end = FrameTracking.anchor(detector, images[images.length - 1], false);
+                        anchorCalls++;
+                        anchorInferences += Detector.inferences - inferencesBefore;
+                        int middleBefore = middleCalls;
+                        Detector.Result[] tracked = FrameTracking.between(gray, results.get(left), end, index -> {
+                            int before = Detector.inferences;
+                            Detector.Result found = FrameTracking.anchor(detector, images[index], true);
+                            middleCalls++;
+                            middleInferences += Detector.inferences - before;
+                            return found;
+                        });
+                        segments++;
+                        if (middleCalls > middleBefore) failedSegments++;
+                        for (int i = 1; i < tracked.length; i++) results.add(tracked[i]);
+                    } finally {
+                        for (Bitmap bitmap : images) if (bitmap != null) bitmap.recycle();
+                    }
+                    previous = gray[gray.length - 1];
+                    left = right;
+                    long now = android.os.SystemClock.elapsedRealtime();
+                    if (now - savedAt >= 7_000 || right == range.last()) {
+                        saveResults(storage, key, total, results);
+                        savedAt = now;
+                    }
+                    String loading = reader.usingBatches() ? "一括読み込み" : "互換読み込み";
+                    int done = results.size() - range.first();
+                    updateProgress("時短追跡中（" + loading + "）  " + done + " / " + range.length() + " コマ",
+                            done * 99 / range.length());
                 }
-                String loading = reader.usingBatches() ? "一括読み込み" : "互換読み込み";
-                updateProgress("時短追跡中（" + loading + "）  " + results.size() + " / " + total + " コマ",
-                        results.size() * 99 / total);
             }
         }
+        // Frames after the swing range are skipped as well.
+        while (results.size() < total) results.add(Detector.NONE);
+        saveResults(storage, key, total, results);
         return results;
     }
 
@@ -662,18 +854,28 @@ public final class MainActivity extends Activity {
     }
 
     private List<Detector.Result> scan(Clip input, DetectionCache storage, Detector detector, int size,
-                                       boolean sequential, boolean adaptive, Repair repair) throws Exception {
-        String key = repair == null ? DetectionCache.scanKey(size, sequential, adaptive)
-                : "scan-v2-" + size + "-compat-repair-" + repair.source;
+                                       boolean sequential, boolean adaptive, Repair repair,
+                                       SwingWindow.Range range) throws Exception {
+        String key = (repair == null ? DetectionCache.scanKey(size, sequential, adaptive)
+                : "scan-v2-" + size + "-compat-repair-" + repair.source) + range.key(input.frameCount);
         var results = storage == null ? new ArrayList<Detector.Result>(input.frameCount) : storage.load(key, input.frameCount);
         int start = results.size();
         if (start == input.frameCount) return results;
-        if (start > 0) updateProgress("前回の " + start + " コマから解析を再開しています…", start * 99 / input.frameCount);
+        if (start > range.first()) updateProgress("前回の " + start + " コマから解析を再開しています…",
+                Math.min(start - range.first(), range.length()) * 99 / range.length());
         long lastSaved = android.os.SystemClock.elapsedRealtime();
-        int firstRead = repair == null ? start : repair.targets.nextSetBit(start);
+        int firstRead = -1;
+        for (int i = Math.max(start, range.first()); i <= range.last(); i++) {
+            if (repair == null || repair.targets.get(i)) { firstRead = i; break; }
+        }
         try (Clip.FrameReader reader = firstRead < 0 ? null : input.openFrames(input.time(firstRead), sequential, false)) {
             for (int i = start; i < input.frameCount; i++) {
                 VideoOutput.checkCancelled();
+                if (!range.contains(i)) {
+                    // Outside the swing range: no detection, the frame counts as not found.
+                    results.add(Detector.NONE);
+                    continue;
+                }
                 if (repair != null && !repair.targets.get(i)) {
                     results.add(repair.base.get(i));
                 } else {
@@ -684,17 +886,19 @@ public final class MainActivity extends Activity {
                     finally { bitmap.recycle(); }
                 }
                 long now = android.os.SystemClock.elapsedRealtime();
-                if ((i + 1) % 12 == 0 || i + 1 == input.frameCount || now - lastSaved >= 8_000) {
+                int done = i - range.first() + 1;
+                if (done % 12 == 0 || i == range.last() || now - lastSaved >= 8_000) {
                     saveResults(storage, key, input.frameCount, results);
                     lastSaved = now;
                 }
-                if (i % 3 == 0 || i + 1 == input.frameCount)
+                if (done % 3 == 0 || i == range.last())
                     updateProgress((secondPass ? "【2回目の解析】" : "")
                                     + (repair == null ? "クラブヘッドを追跡中  " : "不確かな区間を再確認中  ")
-                                    + (i + 1) + " / " + input.frameCount + " コマ",
-                            (i + 1) * 99 / input.frameCount);
+                                    + done + " / " + range.length() + " コマ",
+                            done * 99 / range.length());
             }
         }
+        saveResults(storage, key, input.frameCount, results);
         return results;
     }
 

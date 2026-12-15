@@ -40,11 +40,18 @@ final class Detector implements AutoCloseable {
     static final int THREADS = 4;
     /** Try the phone's AI accelerator (NNAPI) first. Set to false to always use the CPU. */
     static final boolean TRY_ACCELERATOR = false;
+    /**
+     * Use ONNX Runtime's XNNPACK kernels for convolutions on the CPU. Chosen in the app
+     * ("計算方式") so both settings can be timed on the same phone.
+     */
+    static volatile boolean useXnnpack = true;
     /** Which backend the last session used, shown after analysis. */
     static String backend = "CPU";
+    static final Result NONE = new Result(List.of(), null);
     // Counters for one analysis. The analysis runs on a single worker thread.
     static int inferences;
     static long prepNanos, runNanos;
+    private boolean accelerated;
 
     static void resetStats() {
         inferences = 0;
@@ -87,22 +94,42 @@ final class Detector implements AutoCloseable {
                 options.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16));
                 created = env.createSession(model.toString(), options);
                 backend = "NNAPI";
+                accelerated = true;
             } catch (Throwable unavailable) {
                 // Not supported on this phone: fall back to the CPU below.
                 created = null;
                 backend = "CPU（高速回路は使えませんでした）";
             }
         }
-        if (created == null) {
+        if (created == null && useXnnpack) {
             try (var options = new OrtSession.SessionOptions()) {
-                options.setIntraOpNumThreads(THREADS);
+                // ONNX Runtime's XNNPACK guidance: XNNPACK owns the worker threads,
+                // ORT's own pool stays at one thread without spinning.
+                options.setIntraOpNumThreads(1);
                 options.setInterOpNumThreads(1);
+                options.addConfigEntry("session.intra_op.allow_spinning", "0");
                 options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                options.addXnnpack(java.util.Map.of("intra_op_num_threads", String.valueOf(THREADS)));
                 created = env.createSession(model.toString(), options);
+                backend = "XNNPACK";
+                accelerated = true;
+            } catch (Throwable unavailable) {
+                created = null;
+                backend = "CPU（XNNPACKは使えませんでした）";
             }
         }
+        if (created == null) created = cpuSession(model);
         session = created;
         input = session.getInputNames().iterator().next();
+    }
+
+    private OrtSession cpuSession(File model) throws Exception {
+        try (var options = new OrtSession.SessionOptions()) {
+            options.setIntraOpNumThreads(THREADS);
+            options.setInterOpNumThreads(1);
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            return env.createSession(model.toString(), options);
+        }
     }
 
     Result detect(Bitmap frame, int mode) throws Exception {
@@ -230,16 +257,13 @@ final class Detector implements AutoCloseable {
         try {
             return runModel(modelWidth, modelHeight, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
         } catch (Exception failure) {
-            if (!"NNAPI".equals(backend)) throw failure;
-            // The accelerator failed while running: switch to the CPU once and retry this frame.
+            if (!accelerated) throw failure;
+            // The accelerated session failed while running: switch to the CPU once and retry this frame.
+            String failed = backend;
             session.close();
-            try (var options = new OrtSession.SessionOptions()) {
-                options.setIntraOpNumThreads(THREADS);
-                options.setInterOpNumThreads(1);
-                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                session = env.createSession(modelFile.toString(), options);
-            }
-            backend = "CPU（高速回路が途中で失敗したため切替）";
+            session = cpuSession(modelFile);
+            accelerated = false;
+            backend = "CPU（" + failed + "が途中で失敗したため切替）";
             return runModel(modelWidth, modelHeight, scale, px, py, cropLeft, cropTop, frameWidth, frameHeight);
         }
     }

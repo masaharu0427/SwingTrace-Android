@@ -20,9 +20,10 @@ final class DetectionCache {
         directory = new File(root, "analysis-" + session);
     }
 
-    boolean hasCheckpoint(int size, boolean sequential, int frameCount) {
-        if (sequential && hasFrames(scanKey(size, true, true), frameCount)) return true;
-        return hasFrames(scanKey(size, false, true), frameCount);
+    /** {@code range} is {@link SwingWindow.Range#key}: empty for the whole video. */
+    boolean hasCheckpoint(int size, boolean sequential, int frameCount, String range) {
+        if (sequential && hasFrames(scanKey(size, true, true) + range, frameCount)) return true;
+        return hasFrames(scanKey(size, false, true) + range, frameCount);
     }
 
     boolean hasSavedWork() {
@@ -35,8 +36,8 @@ final class DetectionCache {
                 + (adaptive ? "-adaptive" : "-full");
     }
 
-    boolean hasHybridCheckpoint(int frameCount) {
-        return hasFrames(FrameTracking.CACHE_KEY, frameCount) || hasCheckpoint(640, false, frameCount);
+    boolean hasHybridCheckpoint(int frameCount, String range) {
+        return hasFrames(FrameTracking.CACHE_KEY + range, frameCount) || hasCheckpoint(640, false, frameCount, range);
     }
 
     private boolean hasFrames(String name, int total) {

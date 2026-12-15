@@ -8,7 +8,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 record SessionState(String id, String uri, String name, int mode, int frame, int split, int end,
-                    Track.Style style, Track.Shaft shaft, Map<Integer, Track.Point> corrections, Set<Integer> excluded) {
+                    Track.Style style, Track.Shaft shaft, Map<Integer, Track.Point> corrections, Set<Integer> excluded,
+                    int rangeMode, int rangeStartMs, int rangeEndMs, int analyzedFirst, int analyzedLast) {
 
     static SessionState parse(String saved) throws JSONException {
         JSONObject data = new JSONObject(saved);
@@ -27,7 +28,10 @@ record SessionState(String id, String uri, String name, int mode, int frame, int
         return new SessionState(id, data.getString("uri"), data.getString("name"), data.getInt("mode"),
                 data.getInt("frame"), data.getInt("split"), data.getInt("end"),
                 new Track.Style(data.getInt("before"), data.getInt("after"), data.getInt("width")),
-                shaft, points, excluded);
+                shaft, points, excluded,
+                // Added in 1.0.28. Older saved sessions fall back to the automatic swing range.
+                data.optInt("rangeMode", 0), data.optInt("rangeStartMs", -1), data.optInt("rangeEndMs", -1),
+                data.optInt("analyzedFirst", -1), data.optInt("analyzedLast", -1));
     }
 
     String encode() throws JSONException {
@@ -38,7 +42,9 @@ record SessionState(String id, String uri, String name, int mode, int frame, int
         JSONObject data = new JSONObject().put("id", id).put("uri", uri).put("name", name).put("mode", mode)
                 .put("frame", frame).put("split", split).put("end", end)
                 .put("before", style.before()).put("after", style.after()).put("width", style.width())
-                .put("corrections", entries).put("excluded", new JSONArray(excluded));
+                .put("corrections", entries).put("excluded", new JSONArray(excluded))
+                .put("rangeMode", rangeMode).put("rangeStartMs", rangeStartMs).put("rangeEndMs", rangeEndMs)
+                .put("analyzedFirst", analyzedFirst).put("analyzedLast", analyzedLast);
         if (shaft != null) data.put("shaft", writePoint(writePoint(new JSONArray().put(shaft.start()), shaft.first()), shaft.second()));
         return data.toString();
     }
