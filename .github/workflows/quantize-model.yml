@@ -1,0 +1,34 @@
+name: Quantize SwingTrace model
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['trial/int8']
+    paths:
+      - 'Android/tools/quantize/**'
+      - '.github/workflows/quantize-model.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  quantize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tools
+        # Same ONNX Runtime version as the Android app.
+        run: pip install onnxruntime==1.23.2 onnx==1.19.1 numpy
+      - name: Quantize
+        run: python Android/tools/quantize/quantize.py out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quantize-output
+          path: |
+            out/*.onnx
+            out/*.json
+            out/*.txt
+          retention-days: 7
