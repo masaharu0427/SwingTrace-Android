@@ -12,7 +12,7 @@ final class FrameTracking {
     private static final Detector.Result MISSING = new Detector.Result(List.of(), null);
     static final int TRACKED_LABEL = 3;
 
-    static final String CACHE_KEY = "scan-v5-hybrid-compat";
+    static final String CACHE_KEY = "scan-v6-hybrid-compat";
 
     // Why frame-to-frame tracking succeeds or fails. Counted per analysis on the worker thread.
     static int fillCalls, fillOk, failAnchor, failDistance, failFollow, failMismatch;
@@ -60,6 +60,19 @@ final class FrameTracking {
         if (retry) return LIGHT_MIDDLE ? detector.detect(frame, 480, false) : detector.detect(frame, 640, true);
         Detector.Result fast = detector.detect(frame, 480, false);
         return fast.confidence() < .36f ? detector.retryStandard(frame) : fast;
+    }
+
+    /**
+     * True when a segment should use the detector on every frame instead of patch tracking:
+     * an end without a usable head, or a head moving more than about 12 px per frame at 720x1280.
+     * On 2272.mp4 this brought the downswing from 13.9 px to 9.2 px average distance from a
+     * hand-corrected trace (every-frame detection: 8.6 px).
+     */
+    static boolean needsDetector(Detector.Result first, Detector.Result last, int span, int width, int height) {
+        if (first.confidence() < .28f || last.confidence() < .28f) return true;
+        Track.Point a = first.heads().get(0).center(), b = last.heads().get(0).center();
+        double moved = Math.hypot((a.x() - b.x()) * width, (a.y() - b.y()) * height);
+        return moved > .0082 * Math.hypot(width, height) * span;
     }
 
     static Detector.Result[] between(Gray[] frames, Detector.Result first, Detector.Result last, Detect detector) throws Exception {

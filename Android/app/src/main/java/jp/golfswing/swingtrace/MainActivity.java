@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
     private volatile boolean secondPass;
     private long readNanos;
     // Hybrid mode: AI calls at segment ends versus AI calls that fill in a failed segment.
-    private int segments, failedSegments, anchorCalls, anchorInferences, middleCalls, middleInferences;
+    private int segments, failedSegments, anchorCalls, anchorInferences, middleCalls, middleInferences, denseSegments;
     private String clipName = "";
     private String operation = "";
     private VideoOutput.Preview preview;
@@ -620,7 +620,7 @@ public final class MainActivity extends Activity {
             Detector.resetStats();
             readNanos = 0;
             secondPass = false;
-            segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = 0;
+            segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = denseSegments = 0;
             FrameTracking.resetStats();
             SwingWindow.Found window = known != null ? new SwingWindow.Found(known, false, knownNote)
                     : findSwing(input);
@@ -670,8 +670,8 @@ public final class MainActivity extends Activity {
                     readNanos / 1e9, Detector.THREADS,
                     Detector.backend + (Detector.useInt8 ? " / AIモデル 軽量INT8" : " / AIモデル 標準"), secondPass ? " / 標準追跡へ切替あり" : "");
             if (segments > 0) operation += String.format(Locale.JAPAN,
-                    "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
-                    segments, anchorCalls, anchorInferences, failedSegments, middleCalls, middleInferences);
+                    "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 速い区間を全コマAI %d / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
+                    segments, anchorCalls, anchorInferences, denseSegments, failedSegments, middleCalls, middleInferences);
             if (FrameTracking.fillCalls > 0) operation += String.format(Locale.JAPAN,
                     "\nコマ間追跡の判定 %d回（成功 %d / 区間端のAIが弱い %d / 移動が大きすぎる %d / 追跡が途切れた %d / 前後で不一致 %d）"
                             + "\nパッチ照合 %d回（画面端 %d / コントラスト不足 %d / 類似度不足 %d / 不足時の平均差 %d・最大 %d）",
@@ -823,15 +823,32 @@ public final class MainActivity extends Activity {
                         anchorCalls++;
                         anchorInferences += Detector.inferences - inferencesBefore;
                         int middleBefore = middleCalls;
-                        Detector.Result[] tracked = FrameTracking.between(gray, results.get(left), end, index -> {
-                            int before = Detector.inferences;
-                            Detector.Result found = FrameTracking.anchor(detector, images[index], true);
-                            middleCalls++;
-                            middleInferences += Detector.inferences - before;
-                            return found;
-                        });
+                        Detector.Result[] tracked;
+                        if (FrameTracking.needsDetector(results.get(left), end, images.length - 1, input.width, input.height)) {
+                            // Fast or unseen head (mostly the downswing): patch tracking drifts on the
+                            // blurred head there, so every frame gets the detector.
+                            tracked = new Detector.Result[images.length];
+                            tracked[0] = results.get(left);
+                            tracked[images.length - 1] = end;
+                            for (int k = 1; k < images.length - 1; k++) {
+                                VideoOutput.checkCancelled();
+                                int before = Detector.inferences;
+                                tracked[k] = FrameTracking.anchor(detector, images[k], false);
+                                middleCalls++;
+                                middleInferences += Detector.inferences - before;
+                            }
+                            denseSegments++;
+                        } else {
+                            tracked = FrameTracking.between(gray, results.get(left), end, index -> {
+                                int before = Detector.inferences;
+                                Detector.Result found = FrameTracking.anchor(detector, images[index], true);
+                                middleCalls++;
+                                middleInferences += Detector.inferences - before;
+                                return found;
+                            });
+                            if (middleCalls > middleBefore) failedSegments++;
+                        }
                         segments++;
-                        if (middleCalls > middleBefore) failedSegments++;
                         for (int i = 1; i < tracked.length; i++) results.add(tracked[i]);
                     } finally {
                         for (Bitmap bitmap : images) if (bitmap != null) bitmap.recycle();
