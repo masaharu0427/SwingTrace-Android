@@ -44,7 +44,7 @@ final class Detector implements AutoCloseable {
      * Use ONNX Runtime's XNNPACK kernels for convolutions on the CPU. Chosen in the app
      * ("計算方式") so both settings can be timed on the same phone.
      */
-    static volatile boolean useXnnpack = true;
+    static volatile boolean useXnnpack = false;
     /** Which backend the last session used, shown after analysis. */
     static String backend = "CPU";
     static final Result NONE = new Result(List.of(), null);

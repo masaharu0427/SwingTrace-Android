@@ -21,7 +21,10 @@ final class SequentialFrames implements Clip.FrameReader {
     private final int width, height, rotation;
     private MediaFormat outputFormat;
     private boolean inputEnded, outputEnded;
-    private int[] previous, current;
+    // Decoded frames are kept as raw YUV copies. Only the frame that is returned is converted to RGB,
+    // so frames that are skipped (120/240 fps footage, ranges) cost a memory copy instead of a conversion.
+    private Raw previous = new Raw(), current = new Raw();
+    private final int[] pixels;
     private long previousUs = Long.MIN_VALUE, currentUs = Long.MIN_VALUE;
     private long lastRequestUs = Long.MIN_VALUE;
     private PixelMap pixelMap;
@@ -31,8 +34,7 @@ final class SequentialFrames implements Clip.FrameReader {
         this.height = height;
         rotation = clip.rotation;
         if (rotation % 90 != 0) throw new IOException("Unsupported rotation: " + rotation);
-        previous = new int[width * height];
-        current = new int[width * height];
+        pixels = new int[width * height];
 
         extractor = new MediaExtractor();
         MediaCodec decoder = null;
@@ -87,7 +89,8 @@ final class SequentialFrames implements Clip.FrameReader {
         }
         if (currentUs == Long.MIN_VALUE) throw new IOException("No decoded video frames");
         boolean usePrevious = preferPrevious(previousUs, currentUs, targetUs);
-        Bitmap bitmap = Bitmap.createBitmap(usePrevious ? previous : current, width, height, Bitmap.Config.ARGB_8888);
+        convert(usePrevious ? previous : current, pixels);
+        Bitmap bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
         return new Clip.Sample(bitmap, Math.max(0, usePrevious ? previousUs : currentUs));
     }
 
@@ -120,9 +123,9 @@ final class SequentialFrames implements Clip.FrameReader {
                         if (image == null || image.getFormat() != ImageFormat.YUV_420_888) {
                             throw new IOException("Decoder did not provide a flexible YUV image");
                         }
-                        copyPixels(image, previous);
+                        previous.copy(image);
                     }
-                    int[] spare = current;
+                    Raw spare = current;
                     current = previous;
                     previous = spare;
                     previousUs = currentUs;
@@ -161,27 +164,32 @@ final class SequentialFrames implements Clip.FrameReader {
         return true;
     }
 
-    private void copyPixels(Image image, int[] target) {
-        Rect crop = image.getCropRect();
+    private void convert(Raw frame, int[] target) {
+        Rect crop = frame.crop;
         if (pixelMap == null || !pixelMap.crop.equals(crop)) pixelMap = new PixelMap(crop, width, height, rotation);
-        Image.Plane[] planes = image.getPlanes();
-        Plane y = new Plane(planes[0]), u = new Plane(planes[1]), v = new Plane(planes[2]);
+        Raw.Plane y = frame.y, u = frame.u, v = frame.v;
+        byte[] yb = y.bytes, ub = u.bytes, vb = v.bytes;
         int standard = outputFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD, 0);
         boolean full = outputFormat.getInteger(MediaFormat.KEY_COLOR_RANGE, 0) == MediaFormat.COLOR_RANGE_FULL;
         boolean hd = standard == MediaFormat.COLOR_STANDARD_BT709
                 || (standard == 0 && Math.max(crop.width(), crop.height()) >= 1280);
         boolean wide = standard == MediaFormat.COLOR_STANDARD_BT2020;
         int yWeight = full ? 256 : 298;
+        int offset = full ? 0 : 16;
         int red = full ? (wide ? 377 : hd ? 403 : 359) : (wide ? 430 : hd ? 459 : 409);
         int greenU = full ? (wide ? 42 : hd ? 48 : 88) : (wide ? 48 : hd ? 55 : 100);
         int greenV = full ? (wide ? 146 : hd ? 120 : 183) : (wide ? 167 : hd ? 136 : 208);
         int blue = full ? (wide ? 482 : hd ? 475 : 454) : (wide ? 548 : hd ? 541 : 516);
+        int[] mapX = pixelMap.x, mapY = pixelMap.y;
+        boolean swapped = pixelMap.swapped;
         for (int row = 0, i = 0; row < height; row++) {
             for (int column = 0; column < width; column++, i++) {
-                int x = pixelMap.swapped ? pixelMap.x[row] : pixelMap.x[column];
-                int sy = pixelMap.swapped ? pixelMap.y[column] : pixelMap.y[row];
-                int luma = Math.max(0, y.get(x, sy) - (full ? 0 : 16)) * yWeight + 128;
-                int cb = u.get(x / 2, sy / 2) - 128, cr = v.get(x / 2, sy / 2) - 128;
+                int x = swapped ? mapX[row] : mapX[column];
+                int sy = swapped ? mapY[column] : mapY[row];
+                int luma = Math.max(0, (yb[sy * y.row + x * y.pixel] & 255) - offset) * yWeight + 128;
+                int cx = x >> 1, cy = sy >> 1;
+                int cb = (ub[cy * u.row + cx * u.pixel] & 255) - 128;
+                int cr = (vb[cy * v.row + cx * v.pixel] & 255) - 128;
                 int r = clamp((luma + red * cr) >> 8);
                 int g = clamp((luma - greenU * cb - greenV * cr) >> 8);
                 int b = clamp((luma + blue * cb) >> 8);
@@ -190,15 +198,33 @@ final class SequentialFrames implements Clip.FrameReader {
         }
     }
 
-    private static int clamp(int value) { return Math.max(0, Math.min(255, value)); }
+    private static int clamp(int value) { return value < 0 ? 0 : value > 255 ? 255 : value; }
 
-    private record Plane(ByteBuffer buffer, int start, int row, int pixel) {
-        Plane(Image.Plane plane) {
-            this(plane.getBuffer(), plane.getBuffer().position(), plane.getRowStride(), plane.getPixelStride());
+    /** A decoded frame copied out of the codec buffer, so the buffer can be returned at once. */
+    private static final class Raw {
+        Rect crop = new Rect();
+        final Plane y = new Plane(), u = new Plane(), v = new Plane();
+
+        void copy(Image image) {
+            crop = new Rect(image.getCropRect());
+            Image.Plane[] planes = image.getPlanes();
+            y.copy(planes[0]);
+            u.copy(planes[1]);
+            v.copy(planes[2]);
         }
 
-        int get(int x, int y) {
-            return buffer.get(start + y * row + x * pixel) & 255;
+        static final class Plane {
+            byte[] bytes = new byte[0];
+            int row, pixel;
+
+            void copy(Image.Plane plane) {
+                ByteBuffer buffer = plane.getBuffer().duplicate();
+                int size = buffer.remaining();
+                if (bytes.length < size) bytes = new byte[size];
+                buffer.get(bytes, 0, size);
+                row = plane.getRowStride();
+                pixel = plane.getPixelStride();
+            }
         }
     }
 

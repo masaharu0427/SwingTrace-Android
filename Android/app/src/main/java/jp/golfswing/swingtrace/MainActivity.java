@@ -74,7 +74,8 @@ public final class MainActivity extends Activity {
     private int rangeMode = RANGE_AUTO, rangeStartMs = -1, rangeEndMs = -1;
     private SwingWindow.Range analyzedRange;
     private String rangeNote = "";
-    private static final String PREF_XNNPACK = "use_xnnpack";
+    // v2: the 1.0.28 default (XNNPACK) was slower on Pixel, so the saved choice starts over at the CPU.
+    private static final String PREF_XNNPACK_V2 = "use_xnnpack_v2";
     private boolean busy;
     private volatile boolean cancelling;
     private volatile boolean destroyed;
@@ -98,7 +99,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        Detector.useXnnpack = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_XNNPACK, true);
+        Detector.useXnnpack = getSharedPreferences("settings", MODE_PRIVATE).getBoolean(PREF_XNNPACK_V2, false);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
         showEditor();
@@ -200,7 +201,7 @@ public final class MainActivity extends Activity {
             if (!busy) buildRangeLimit(content);
             add(content, button("追跡モード  " + MODE_LABELS[mode], false, this::chooseMode), 6);
             add(content, button("解析範囲  " + rangeSummary(), false, this::chooseRange), 5);
-            add(content, button("計算方式  " + (Detector.useXnnpack ? "XNNPACK（高速化を試す）" : "標準CPU"),
+            add(content, button("計算方式  " + (Detector.useXnnpack ? "XNNPACK（試験）" : "標準CPU"),
                     false, this::chooseCompute), 5);
             if (samples == null) {
                 String action = canResumeAnalysis() ? "解析を再開する" : "自動追跡する";
@@ -562,12 +563,12 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseCompute() {
-        String[] labels = {"XNNPACK（高速化を試す）", "標準CPU（従来の方式）"};
+        String[] labels = {"XNNPACK（試験）", "標準CPU（おすすめ）"};
         new AlertDialog.Builder(this).setTitle("計算方式")
                 .setSingleChoiceItems(labels, Detector.useXnnpack ? 0 : 1, (dialog, choice) -> {
                     Detector.useXnnpack = choice == 0;
                     getSharedPreferences("settings", MODE_PRIVATE).edit()
-                            .putBoolean(PREF_XNNPACK, Detector.useXnnpack).apply();
+                            .putBoolean(PREF_XNNPACK_V2, Detector.useXnnpack).apply();
                     dialog.dismiss();
                     showEditor();
                 }).setNegativeButton("閉じる", null).show();
@@ -771,7 +772,7 @@ public final class MainActivity extends Activity {
         int stride = Math.max(3, Math.min(10, (int) Math.round(input.fps / 6)));
         long savedAt = android.os.SystemClock.elapsedRealtime();
         if (first < range.last() || results.size() <= range.last()) {
-            try (var reader = new BatchedFrames(input, true)) {
+            try (var reader = new HybridFrames(input, first)) {
                 long firstReadStart = System.nanoTime();
                 Bitmap initial = reader.frame(first);
                 readNanos += System.nanoTime() - firstReadStart;
@@ -821,7 +822,7 @@ public final class MainActivity extends Activity {
                         saveResults(storage, key, total, results);
                         savedAt = now;
                     }
-                    String loading = reader.usingBatches() ? "一括読み込み" : "互換読み込み";
+                    String loading = reader.label();
                     int done = results.size() - range.first();
                     updateProgress("時短追跡中（" + loading + "）  " + done + " / " + range.length() + " コマ",
                             done * 99 / range.length());
