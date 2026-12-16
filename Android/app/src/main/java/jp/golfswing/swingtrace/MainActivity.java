@@ -1120,10 +1120,49 @@ public final class MainActivity extends Activity {
         refreshReview();
     }
 
+    private String versionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception failure) {
+            return "?";
+        }
+    }
+
+    /** Copies the per-frame head positions so that the timing can be reproduced off the device. */
+    private void copyTrackData() {
+        if (samples == null || drawing == null) return;
+        Track.Timing timing = Track.timing(samples, clip.fps);
+        var text = new StringBuilder();
+        text.append("SwingTrace ").append(versionName())
+                .append(String.format(Locale.US, " fps=%.3f size=%dx%d", clip.fps, clip.width, clip.height))
+                .append(" top=").append(timing.top()).append(" split=").append(timing.split())
+                .append(" drawnSplit=").append(drawing.split()).append(" override=").append(splitOverride)
+                .append(" impact=").append(timing.impact()).append(" low=").append(timing.lowPoint())
+                .append(" end=").append(drawing.end()).append('\n');
+        text.append("frame,kind,review,x,y,drawnKind,drawnX,drawnY\n");
+        Track.Sample[] drawn = drawing.samples();
+        for (int i = 0; i < samples.length; i++) {
+            Track.Sample a = samples[i], b = drawn[i];
+            text.append(i).append(',').append(a.kind()).append(',').append(a.review() ? 1 : 0).append(',')
+                    .append(a.point() == null ? "" : String.format(Locale.US, "%.4f,%.4f", a.point().x(), a.point().y()))
+                    .append(a.point() == null ? "," : "").append(',').append(b.kind()).append(',')
+                    .append(b.point() == null ? "," : String.format(Locale.US, "%.4f,%.4f", b.point().x(), b.point().y()))
+                    .append('\n');
+        }
+        var clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SwingTrace軌道データ", text));
+        android.widget.Toast.makeText(this, "軌道データをコピーしました（" + samples.length + "コマ）",
+                android.widget.Toast.LENGTH_LONG).show();
+    }
+
     private void trackSettings() {
         String[] settings = {"色切り替えをこのコマに設定", "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
-                "切り替え前の色", "切り替え後の色", "線の太さ"};
-        new AlertDialog.Builder(this).setTitle("軌道の設定").setItems(settings, (dialog, choice) -> {
+                "切り替え前の色", "切り替え後の色", "線の太さ", "軌道データをコピー（確認用）"};
+        new AlertDialog.Builder(this).setTitle("軌道の設定（" + versionName() + "）").setItems(settings, (dialog, choice) -> {
+            if (choice == 6) {
+                copyTrackData();
+                return;
+            }
             switch (choice) {
                 case 0 -> splitOverride = frame;
                 case 1 -> endOverride = frame;
