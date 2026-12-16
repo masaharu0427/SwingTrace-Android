@@ -62,7 +62,35 @@ final class TurnTest {
         x[0] = .50f; // sideways travel into the top
         int split = Track.turnaround(x, y, 10, 39, .6f, 30);
         check(split <= 16, "stops once the head has clearly dropped: " + split);
+        verifyRecorded();
         System.out.println("color change at the turnaround: OK");
+    }
+
+    /** Head positions copied from the app for 2273.mp4 (behind view, 30 fps). */
+    private static void verifyRecorded() {
+        try {
+            var lines = java.nio.file.Files.readAllLines(java.nio.file.Path.of("tests/host/data/2273.csv"));
+            Track.Sample[] raw = new Track.Sample[lines.size() - 2], drawn = new Track.Sample[raw.length];
+            for (int i = 0; i < raw.length; i++) {
+                String[] f = lines.get(i + 2).split(",", -1);
+                raw[i] = sample(f[1], f[2], f[3], f[4]);
+                drawn[i] = sample(f[5], "1", f[6], f[7]);
+            }
+            var found = Track.timing(raw, 30.075);
+            check(found.top() == 81, "highest point: " + found);
+            check(found.split() >= 125 && found.split() <= 129, "tip behind the head near frame 127: " + found);
+            int onDrawn = Track.turnaround(drawn, found.top(), found.impact(), 30.075);
+            check(onDrawn >= 125 && onDrawn <= 129, "tip on drawn rows: " + onDrawn);
+            System.out.println("2273.mp4: top " + found.top() + ", color change " + found.split()
+                    + " (drawn " + onDrawn + "), impact " + found.impact());
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static Track.Sample sample(String kind, String review, String x, String y) {
+        Track.Point point = x.isEmpty() ? null : new Track.Point(Float.parseFloat(x), Float.parseFloat(y));
+        return new Track.Sample(point, Track.Kind.valueOf(kind), review.equals("1"));
     }
 
     private static Track.Sample[] rows(float[][] points) {

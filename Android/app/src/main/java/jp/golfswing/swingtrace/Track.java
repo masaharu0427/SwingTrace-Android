@@ -263,7 +263,9 @@ final class Track {
      * drops slightly after its highest point before the downswing begins.
      */
     static int turnaround(float[] x, float[] y, int top, int impact, float lift, double fps) {
-        int limit = Math.min(impact - 1, top + (int) Math.round(fps * .70));
+        // The head can drift behind the player's head slowly, for well over a second
+        // (2273.mp4: frames 81 to 127), so search up to the downswing, not a fixed time.
+        int limit = impact - 1;
         int tip = backTip(x, y, top, limit, lift);
         return tip >= 0 ? tip : sideways(x, y, top, impact, lift, fps);
     }
