@@ -154,22 +154,21 @@ final class Track {
         int first = -1;
         for (int i = 0; i <= end; i++) if (rows[i].point != null) { first = i; break; }
         if (first < 0 || end - first < 4) return new Timing(-1, end, -1, null, -1);
-        float[] values = new float[rows.length];
+        float[] values = new float[rows.length], across = new float[rows.length];
         for (int left = first, right; left < end; left = right) {
             right = left + 1;
             while (rows[right].point == null) right++;
-            for (int i = left; i < right; i++) values[i] = mix(rows[left].point, rows[right].point,
-                    (float) (i - left) / (right - left)).y;
+            for (int i = left; i < right; i++) {
+                Point p = mix(rows[left].point, rows[right].point, (float) (i - left) / (right - left));
+                values[i] = p.y;
+                across[i] = p.x;
+            }
         }
         values[end] = rows[end].point.y;
-        float[] smooth = values.clone();
+        across[end] = rows[end].point.x;
         int radius = Math.max(1, (int) Math.round(fps * .035));
-        for (int i = first; i <= end; i++) {
-            int a = Math.max(first, i - radius), b = Math.min(end, i + radius);
-            float sum = 0;
-            for (int j = a; j <= b; j++) sum += values[j];
-            smooth[i] = sum / (b - a + 1);
-        }
+        float[] smooth = average(values, first, end, radius);
+        float[] smoothX = average(across, first, end, radius);
         float[] address = Arrays.copyOfRange(smooth, first, Math.min(end + 1, first + Math.max(3, (int) Math.round(fps * .16))));
         Arrays.sort(address);
         int chosenTop = -1, chosenImpact = -1;
@@ -188,7 +187,7 @@ final class Track {
         if (chosenTop >= 0) {
             int top = chosenTop, impact = chosenImpact;
             float lift = bestLift;
-            int split = top;
+            int split = turnaround(smoothX, smooth, top, impact, lift, fps);
             int nearImpact = impact;
             while (nearImpact <= end && smooth[nearImpact] < smooth[top] + .9f * lift) nearImpact++;
             if (nearImpact <= end) impact = nearImpact;
@@ -207,6 +206,42 @@ final class Track {
             return new Timing(split, end, impact, addressPoint, lowPoint);
         }
         return new Timing(-1, end, -1, null, -1);
+    }
+
+    private static float[] average(float[] values, int first, int end, int radius) {
+        float[] smooth = values.clone();
+        for (int i = first; i <= end; i++) {
+            int a = Math.max(first, i - radius), b = Math.min(end, i + radius);
+            float sum = 0;
+            for (int j = a; j <= b; j++) sum += values[j];
+            smooth[i] = sum / (b - a + 1);
+        }
+        return smooth;
+    }
+
+    /**
+     * The color changes where the head turns back, not at its highest point.
+     * Seen from behind, the head often keeps travelling toward the target and
+     * drops slightly after its highest point before the downswing begins.
+     */
+    static int turnaround(float[] x, float[] y, int top, int impact, float lift, double fps) {
+        int back = Math.max(2, (int) Math.round(fps * .10));
+        int from = Math.max(0, top - back);
+        float travel = x[top] - x[from];
+        // Without clear sideways travel into the top, keep the highest point.
+        if (Math.abs(travel) < .012f) return top;
+        float side = Math.signum(travel);
+        int limit = Math.min(impact - 1, top + (int) Math.round(fps * .40));
+        int best = top;
+        float farthest = side * x[top];
+        for (int i = top + 1; i <= limit; i++) {
+            // A head well below the top is already in the downswing.
+            if (y[i] - y[top] > .30f * lift) break;
+            float reach = side * x[i];
+            if (reach > farthest) { farthest = reach; best = i; }
+            else if (farthest - reach > .008f) break;
+        }
+        return side * (x[best] - x[top]) >= .004f ? best : top;
     }
 
     private static Point stableAddress(Sample[] rows, int first, double fps) {

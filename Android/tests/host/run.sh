@@ -8,3 +8,4 @@ javac --release 17 -d "$out" "$src/Track.java" "$src/TrajectoryFit.java" "$src/S
 java -cp "$out" jp.golfswing.swingtrace.Test
 java -cp "$out" jp.golfswing.swingtrace.ImpactTest
 java -cp "$out" jp.golfswing.swingtrace.SwingWindowTest
+java -cp "$out" jp.golfswing.swingtrace.TurnTest
