@@ -30,6 +30,14 @@ final class TurnTest {
         found = Track.timing(rows(tip), 30);
         check(Math.abs(found.split() - 15) <= 1, "tip behind the head: " + found);
 
+        check(found.top() == 11, "highest point kept for the editor: " + found);
+        check(Track.turnaround(rows(tip), found.top(), found.impact(), 30) == found.split(),
+                "drawn rows give the same tip");
+        Track.Sample[] gap = rows(tip);
+        gap[13] = new Track.Sample(null, Track.Kind.MISSING, true);
+        int filled = Track.turnaround(gap, 11, found.impact(), 30);
+        check(Math.abs(filled - 15) <= 1, "tip found across a missing frame: " + filled);
+
         // Turning back right at the highest point keeps the highest point.
         float[][] direct = behind.clone();
         direct[15] = new float[]{.36f, .21f};

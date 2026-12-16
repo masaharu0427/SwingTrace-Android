@@ -146,7 +146,11 @@ final class Track {
         return -1;
     }
 
-    record Timing(int split, int end, int impact, Point address, int lowPoint) {}
+    record Timing(int split, int end, int impact, Point address, int lowPoint, int top) {
+        Timing(int split, int end, int impact, Point address, int lowPoint) {
+            this(split, end, impact, address, lowPoint, split);
+        }
+    }
 
     static Timing timing(Sample[] rows, double fps) {
         int end = rows.length - 1;
@@ -201,11 +205,45 @@ final class Track {
                 if (!visible(rows, i - 1)) continue;
                 int j = i;
                 while (j < rows.length && !visible(rows, j)) j++;
-                if (j - i >= gap) return new Timing(split, i - 1, impact, addressPoint, lowPoint);
+                if (j - i >= gap) return new Timing(split, i - 1, impact, addressPoint, lowPoint, top);
             }
-            return new Timing(split, end, impact, addressPoint, lowPoint);
+            return new Timing(split, end, impact, addressPoint, lowPoint, top);
         }
         return new Timing(-1, end, -1, null, -1);
+    }
+
+    /**
+     * Finds the color change from the highest point on the given rows. The
+     * editor calls this with the gap-filled rows that are actually drawn, so a
+     * tip filled by interpolation is found as well.
+     */
+    static int turnaround(Sample[] rows, int top, int impact, double fps) {
+        if (top < 0 || impact <= top || top >= rows.length) return top;
+        int end = Math.min(rows.length - 1, impact);
+        int first = -1;
+        for (int i = 0; i <= end; i++) if (rows[i].point != null) { first = i; break; }
+        if (first < 0 || first > top) return top;
+        while (end > top && rows[end].point == null) end--;
+        float[] x = new float[rows.length], y = new float[rows.length];
+        for (int left = first, right; left < end; left = right) {
+            right = left + 1;
+            while (right < end && rows[right].point == null) right++;
+            if (rows[right].point == null) return top;
+            for (int i = left; i < right; i++) {
+                Point p = mix(rows[left].point, rows[right].point, (float) (i - left) / (right - left));
+                x[i] = p.x;
+                y[i] = p.y;
+            }
+        }
+        x[end] = rows[end].point.x;
+        y[end] = rows[end].point.y;
+        int radius = Math.max(1, (int) Math.round(fps * .035));
+        float[] sx = average(x, first, end, radius), sy = average(y, first, end, radius);
+        float[] address = Arrays.copyOfRange(sy, first, Math.min(end + 1, first + Math.max(3, (int) Math.round(fps * .16))));
+        Arrays.sort(address);
+        float lift = address[address.length / 2] - sy[top];
+        if (lift <= 0) return top;
+        return turnaround(sx, sy, top, Math.min(impact, end + 1), lift, fps);
     }
 
     private static float[] average(float[] values, int first, int end, int radius) {

@@ -67,7 +67,7 @@ public final class MainActivity extends Activity {
     private Track.Shaft shaft;
     private final ShaftPlacement shaftPlacement = new ShaftPlacement();
     private Track.Style style = new Track.Style(BLUE, RED, 4);
-    private int mode = HYBRID_MODE, frame, splitOverride = -1, endOverride = -1;
+    private int mode = HYBRID_MODE, frame, splitOverride = -1, endOverride = -1, autoTop = -1;
     // Analysis range. RANGE_AUTO finds the swing from motion; the result is kept in analyzedRange.
     private static final int RANGE_AUTO = 0, RANGE_WHOLE = 1, RANGE_MANUAL = 2;
     private static final String[] RANGE_LABELS = {"自動（スイング部分のみ）", "動画全体", "時間を指定"};
@@ -964,6 +964,11 @@ public final class MainActivity extends Activity {
         int end = endOverride >= 0 ? endOverride : samples.length - 1;
         Track.Sample[] displayed = Track.completeDownswing(samples, timing, split, end, clip.fps, clip.width, clip.height);
         displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
+        if (splitOverride < 0 && timing.top() >= 0) {
+            // Judge the turnaround on the rows that are drawn, including filled gaps.
+            split = Math.max(split, Track.turnaround(displayed, timing.top(), timing.impact(), clip.fps));
+        }
+        autoTop = timing.top();
         boolean[] breaks = Track.segmentBreaks(displayed, clip.fps, clip.width, clip.height);
         Track.Point[] trace = TrajectoryFit.smooth(displayed, breaks, split, end, timing.lowPoint(),
                 clip.fps, clip.width, clip.height);
@@ -983,7 +988,10 @@ public final class MainActivity extends Activity {
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
         };
-        counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state);
+        String split = drawing.split() < 0 ? "" : splitOverride >= 0
+                ? "  ·  色切替 " + (drawing.split() + 1) + "（手動）"
+                : "  ·  色切替 " + (drawing.split() + 1) + "（自動・最高点 " + (autoTop + 1) + "）";
+        counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state + split);
         updateShaftPrompt();
         if (frameView != null) frameView.invalidate();
     }
