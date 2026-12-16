@@ -225,6 +225,38 @@ final class Track {
      * drops slightly after its highest point before the downswing begins.
      */
     static int turnaround(float[] x, float[] y, int top, int impact, float lift, double fps) {
+        int limit = Math.min(impact - 1, top + (int) Math.round(fps * .50));
+        int tip = backTip(x, y, top, limit, lift);
+        return tip >= 0 ? tip : sideways(x, y, top, impact, lift, fps);
+    }
+
+    /**
+     * Seen from behind, the head often drops behind the player's head after
+     * its highest point and comes back from a sharp tip. That tip is where the
+     * backswing ends: the head moves out from the top and then returns toward it.
+     */
+    static int backTip(float[] x, float[] y, int top, int limit, float lift) {
+        int tip = -1;
+        float dx = 0, dy = 0, reach = 0;
+        for (int i = top + 1; i <= limit; i++) {
+            if (y[i] - y[top] > .35f * lift) break;
+            float ox = x[i] - x[top], oy = y[i] - y[top];
+            if (tip < 0 || ox * dx + oy * dy > reach) {
+                float length = (float) Math.hypot(ox, oy);
+                if (length < 1e-6f) continue;
+                // Follow the outward direction while the head is still moving away.
+                tip = i;
+                dx = ox / length;
+                dy = oy / length;
+                reach = length;
+            } else if (reach >= .04f && ox * dx + oy * dy <= .75f * reach) {
+                return tip;
+            }
+        }
+        return -1;
+    }
+
+    private static int sideways(float[] x, float[] y, int top, int impact, float lift, double fps) {
         int back = Math.max(2, (int) Math.round(fps * .10));
         int from = Math.max(0, top - back);
         float travel = x[top] - x[from];

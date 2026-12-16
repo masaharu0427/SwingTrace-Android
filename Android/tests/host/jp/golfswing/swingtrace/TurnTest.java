@@ -16,6 +16,20 @@ final class TurnTest {
         var found = Track.timing(rows(behind), 30);
         check(found.split() == 17, "turnaround after the highest point: " + found);
 
+        // From behind (as in 2429.png): after the highest point the head drops
+        // behind the player's head to a sharp tip (frame 15), then comes back.
+        float[][] tip = {
+                {.68f, .80f}, {.68f, .80f}, {.68f, .80f}, {.68f, .80f}, {.68f, .80f},
+                {.66f, .74f}, {.60f, .62f}, {.50f, .50f}, {.38f, .38f}, {.25f, .30f},
+                {.13f, .25f}, {.07f, .23f},
+                {.12f, .27f}, {.18f, .31f}, {.22f, .34f}, {.23f, .355f},
+                {.18f, .345f}, {.13f, .33f},
+                {.11f, .40f}, {.14f, .50f}, {.22f, .60f}, {.32f, .70f}, {.45f, .78f}, {.60f, .83f}, {.68f, .82f},
+                {.75f, .70f}, {.80f, .55f}, {.82f, .42f}
+        };
+        found = Track.timing(rows(tip), 30);
+        check(Math.abs(found.split() - 15) <= 1, "tip behind the head: " + found);
+
         // Turning back right at the highest point keeps the highest point.
         float[][] direct = behind.clone();
         direct[15] = new float[]{.36f, .21f};
