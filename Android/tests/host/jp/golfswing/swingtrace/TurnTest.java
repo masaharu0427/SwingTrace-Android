@@ -38,6 +38,16 @@ final class TurnTest {
         int filled = Track.turnaround(gap, 11, found.impact(), 30);
         check(Math.abs(filled - 15) <= 1, "tip found across a missing frame: " + filled);
 
+        // As in 2434.png: the head pauses at the top for a few frames, with a
+        // little noise toward the upper left, before it drops to the tip.
+        java.util.List<float[]> paused = new java.util.ArrayList<>(java.util.Arrays.asList(tip));
+        paused.add(12, new float[]{.066f, .228f});
+        paused.add(12, new float[]{.068f, .229f});
+        paused.add(12, new float[]{.065f, .227f});
+        paused.add(12, new float[]{.067f, .229f});
+        found = Track.timing(rows(paused.toArray(new float[0][])), 30);
+        check(Math.abs(found.split() - 19) <= 1, "tip after a pause at the top: " + found);
+
         // Turning back right at the highest point keeps the highest point.
         float[][] direct = behind.clone();
         direct[15] = new float[]{.36f, .21f};
