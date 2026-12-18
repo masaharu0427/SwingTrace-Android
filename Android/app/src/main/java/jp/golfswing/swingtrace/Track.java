@@ -16,6 +16,13 @@ final class Track {
         Point times(float s) { return new Point(s * x, s * y); }
         float distance(Point p) { return (float) Math.hypot(x - p.x, y - p.y); }
         Point clip() { return new Point(Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))); }
+        /**
+         * Filled points may leave the picture: the head goes above the top edge at the top of
+         * a long backswing and finish (2503.mp4, frames 94-105 and 189-193). Clamping them to
+         * the edge drew a line along it, so only far-off values are limited; the drawing clips.
+         */
+        Point loose() { return new Point(Math.max(-.25f, Math.min(1.25f, x)), Math.max(-.25f, Math.min(1.25f, y))); }
+        boolean inside() { return x >= 0 && x <= 1 && y >= 0 && y <= 1; }
     }
     enum Kind { HEAD, SHAFT, ESTIMATE, DOWNSWING_ESTIMATE, MISSING, MANUAL, EXCLUDED }
     record Sample(Point point, Kind kind, boolean review) {}
@@ -321,7 +328,10 @@ final class Track {
         int tip = -1;
         float reach = 0;
         for (int i = top + 1; i <= limit; i++) {
-            if (y[i] - y[top] > .35f * lift) break;
+            // The head can drop far behind the player's head before it turns back
+            // (2503.mp4: about 42% of the lift, frames 129-142), so allow half the lift.
+            // A real downswing keeps moving away from the top and never turns back here.
+            if (y[i] - y[top] > .50f * lift) break;
             float ox = x[i] - x[top], oy = y[i] - y[top];
             float length = (float) Math.hypot(ox, oy);
             // Follow the head while it is still moving away from the top. The
@@ -437,7 +447,7 @@ final class Track {
             for (int i = left + 1; i < right; i++) {
                 float t = (float) (i - left) / span;
                 Point point = hermite(a.point, b.point, entry, exit, t);
-                rows[i] = new Sample(point.clip(), Kind.DOWNSWING_ESTIMATE, true);
+                rows[i] = new Sample(point.loose(), Kind.DOWNSWING_ESTIMATE, true);
             }
         }
         return rows;
@@ -484,7 +494,7 @@ final class Track {
         for (int i = left + 1; i < right; i++) {
             float t = (float) (i - left) / span;
             Point p = curved ? hermite(a, b, v0, v1, t) : mix(a, b, t);
-            rows[i] = new Sample(p.clip(), Kind.ESTIMATE, true);
+            rows[i] = new Sample(p.loose(), Kind.ESTIMATE, true);
         }
     }
 

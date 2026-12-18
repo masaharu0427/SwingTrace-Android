@@ -11,3 +11,4 @@ java -cp "$out" jp.golfswing.swingtrace.SwingWindowTest
 java -cp "$out" jp.golfswing.swingtrace.TurnTest
 java -cp "$out" jp.golfswing.swingtrace.Genki1Test
 java -cp "$out" jp.golfswing.swingtrace.AndroidDataTest
+java -cp "$out" jp.golfswing.swingtrace.Android2503Test
