@@ -123,6 +123,17 @@ final class Track {
             }
             if (best != null) samples[i] = new Sample(best.center().clip(), Kind.HEAD, true);
         }
+        // A shaft tip between two detected heads is weaker evidence than the heads
+        // themselves. When it lies well off the line joining them, the trace zigzags
+        // (2497.mp4 frames 72 and 76, 2499.mp4 frame 154: 24-32 px off at 720x1280),
+        // so leave the frame to the interpolation below instead.
+        for (int i = 1; i + 1 < count; i++) {
+            if (samples[i].kind != Kind.SHAFT) continue;
+            Sample a = samples[i - 1], b = samples[i + 1];
+            if (!direct(a) || !direct(b)) continue;
+            double off = distance(samples[i].point, mix(a.point, b.point, .5f), width, height);
+            if (off > Math.max(.008 * diagonal, .35 * distance(a.point, b.point, width, height))) samples[i] = missing;
+        }
         int left = -1, gap = Math.max(1, (int) Math.round(fps * .14));
         for (int i = 0; i < count; i++) {
             if (samples[i].kind == Kind.EXCLUDED) { left = -1; continue; }

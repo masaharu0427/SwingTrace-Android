@@ -56,16 +56,19 @@ final class SwingWindow {
         int n = Math.min(times.length, motion.length);
         if (n < 8) return new Found(all, false, "動きを読み取れなかったため全体を解析");
 
-        // Smooth over about 0.2 s so a single noisy frame does not win.
+        // Take the median over about 0.2 s, not the mean. A refocus or exposure jump changes most
+        // of the picture for one or two frames (2499.mp4, frames 238-239: 36% and 16% against
+        // about 4% at impact). Its mean over 0.2 s beat the swing and the window started at the
+        // top, so the address and backswing were never analyzed. A swing keeps moving for the
+        // whole 0.2 s, so its median stays high.
         double[] smooth = new double[n];
+        float[] recent = new float[n];
         for (int i = 1; i < n; i++) {
-            double sum = 0;
             int count = 0;
-            for (int j = i; j >= 1 && times[i] - times[j] <= 0.2; j--) {
-                sum += motion[j];
-                count++;
-            }
-            smooth[i] = count == 0 ? 0 : sum / count;
+            for (int j = i; j >= 1 && times[i] - times[j] <= 0.2; j--) recent[count++] = motion[j];
+            if (count == 0) continue;
+            java.util.Arrays.sort(recent, 0, count);
+            smooth[i] = count % 2 == 1 ? recent[count / 2] : (recent[count / 2 - 1] + recent[count / 2]) / 2.0;
         }
         int peak = -1;
         for (int i = 1; i < n; i++) {
