@@ -45,7 +45,11 @@ final class TrajectoryFit {
             Track.Sample sample = samples[start + i];
             x[i] = sample.point().x() * width;
             y[i] = sample.point().y() * height;
-            fixed[i] = i == 0 || i == count - 1 || start + i == split || start + i == lowPoint
+            // An end that is only a shaft tip is not fixed: the tip is the hosel, beside the head,
+            // and pinning it pulled the line into a dent where the head was lost (as in
+            // SwingTrace Web; Golf_FaceOn_RH 720p, frame 108).
+            boolean end = (i == 0 || i == count - 1) && sample.kind() != Track.Kind.SHAFT;
+            fixed[i] = end || start + i == split || start + i == lowPoint
                     || sample.kind() == Track.Kind.MANUAL;
             weights[i] = switch (sample.kind()) {
                 case HEAD -> sample.review() ? .55 : 1;
