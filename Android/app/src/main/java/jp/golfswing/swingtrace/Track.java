@@ -141,6 +141,7 @@ final class Track {
             double off = distance(samples[i].point, mix(a.point, b.point, .5f), width, height);
             if (off > Math.max(.008 * diagonal, .35 * distance(a.point, b.point, width, height))) samples[i] = missing;
         }
+        moveTipsToHead(samples, detections, width, height, diagonal);
         int left = -1, gap = Math.max(1, (int) Math.round(fps * .14));
         for (int i = 0; i < count; i++) {
             if (samples[i].kind == Kind.EXCLUDED) { left = -1; continue; }
@@ -414,6 +415,72 @@ final class Track {
         if (rows[i].kind == Kind.MANUAL) return true;
         return rows[i].kind == Kind.HEAD && (!rows[i].review
                 || i > 0 && direct(rows[i - 1]) || i + 1 < rows.length && direct(rows[i + 1]));
+    }
+
+    /**
+     * Shifts runs of shaft tips onto the head center (as SwingTrace Web does).
+     *
+     * <p>The shaft tip is the hosel, not the middle of the head. When the head blurs for several
+     * frames in a row, the line ran along the hosel and came back to the head at both ends: an
+     * S-bend in the backswing (Golf_FaceOn_RH: tips 71-78 are 30-40 px inside the head at
+     * 1080x1920). The frames right next to such a run show both, so their head-to-tip offset is
+     * added, changing linearly across the run when both sides have one.
+     *
+     * <p>Only runs of 3 or more frames are moved, and only with an offset seen in at least two
+     * frames that start right next to the run and agree. Near impact the club turns so fast that
+     * the offset a few frames away no longer holds (2487.mp4: 162-168 were pushed into the mat).
+     */
+    static void moveTipsToHead(Sample[] samples, List<Detector.Result> detections,
+                               int width, int height, double diagonal) {
+        int count = samples.length;
+        for (int first = 0; first < count; ) {
+            if (samples[first].kind != Kind.SHAFT) { first++; continue; }
+            int last = first;
+            while (last + 1 < count && samples[last + 1].kind == Kind.SHAFT) last++;
+            if (last - first + 1 >= 3) {
+                double[] before = tipOffset(samples, detections, first - 1, -1, width, height, diagonal);
+                double[] after = tipOffset(samples, detections, last + 1, 1, width, height, diagonal);
+                if (before != null || after != null) {
+                    for (int i = first; i <= last; i++) {
+                        double ratio = (i - first + 1.0) / (last - first + 2.0);
+                        double dx = before == null ? after[0] : after == null ? before[0]
+                                : before[0] * (1 - ratio) + after[0] * ratio;
+                        double dy = before == null ? after[1] : after == null ? before[1]
+                                : before[1] * (1 - ratio) + after[1] * ratio;
+                        Point p = samples[i].point;
+                        samples[i] = new Sample(new Point((float) (p.x() + dx / width),
+                                (float) (p.y() + dy / height)).clip(), Kind.SHAFT, true);
+                    }
+                }
+            }
+            first = last + 1;
+        }
+    }
+
+    /** Median head-to-tip offset in pixels over up to 3 frames from {@code start}, or null. */
+    private static double[] tipOffset(Sample[] samples, List<Detector.Result> detections, int start,
+                                      int step, int width, int height, double diagonal) {
+        double[] dx = new double[3], dy = new double[3];
+        int found = 0;
+        for (int i = start; i >= 0 && i < samples.length && found < 3; i += step) {
+            Point tip = i < detections.size() ? detections.get(i).tip() : null;
+            if (samples[i].kind != Kind.HEAD || tip == null || atEdge(tip, width, height)) break;
+            dx[found] = (samples[i].point.x() - tip.x()) * width;
+            dy[found] = (samples[i].point.y() - tip.y()) * height;
+            found++;
+        }
+        if (found < 2) return null;
+        double mx = median(dx, found), my = median(dy, found);
+        double spread = 0;
+        for (int k = 0; k < found; k++) spread = Math.max(spread, Math.hypot(dx[k] - mx, dy[k] - my));
+        if (Math.hypot(mx, my) > .04 * diagonal || spread > .01 * diagonal) return null;
+        return new double[] {mx, my};
+    }
+
+    private static double median(double[] values, int count) {
+        double[] sorted = java.util.Arrays.copyOf(values, count);
+        java.util.Arrays.sort(sorted);
+        return count % 2 == 1 ? sorted[count / 2] : (sorted[count / 2 - 1] + sorted[count / 2]) / 2;
     }
 
     private static boolean direct(Sample row) { return row.kind == Kind.HEAD || row.kind == Kind.MANUAL; }
