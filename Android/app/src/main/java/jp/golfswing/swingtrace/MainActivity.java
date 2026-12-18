@@ -1512,7 +1512,7 @@ public final class MainActivity extends Activity {
                 markShaftPoint(canvas, adjusted.second(), 0xffffdf3e);
             } else {
                 Track.Point head = drawing.samples()[bitmapIndex].point();
-                if (head != null) mark(canvas, head, drawing.samples()[bitmapIndex].kind() == Track.Kind.MANUAL
+                if (head != null && head.inside()) mark(canvas, head, drawing.samples()[bitmapIndex].kind() == Track.Kind.MANUAL
                         ? 0xff52e3ff : ACCENT);
             }
             if (shaftPlacement.active() && bitmapIndex == frame) {

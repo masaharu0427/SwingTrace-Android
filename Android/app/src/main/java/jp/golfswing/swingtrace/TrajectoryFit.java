@@ -94,7 +94,7 @@ final class TrajectoryFit {
         }
         for (int i = 0; i < count; i++) {
             if (!fixed[i]) points[start + i] = new Track.Point((float) (fittedX[i] / width),
-                    (float) (fittedY[i] / height)).clip();
+                    (float) (fittedY[i] / height)).loose();
         }
     }
 
