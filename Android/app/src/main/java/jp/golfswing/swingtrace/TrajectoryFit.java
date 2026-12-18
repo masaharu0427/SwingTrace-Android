@@ -20,6 +20,13 @@ final class TrajectoryFit {
             while (stop < last && !breaks[stop + 1] && points[stop + 1] != null
                     && samples[stop + 1].kind() != Track.Kind.DOWNSWING_ESTIMATE) stop++;
             if (stop - start >= BANDWIDTH) fit(samples, points, start, stop, split, lowPoint, fps, width, height);
+            // Fit the part after the low point again on its own, through the low point. In the
+            // one fit, the speed of the downswing carried the line on below the low point after
+            // impact (2503.mp4: about 50 px at 165-166, though every detection there is higher).
+            // The part before keeps the joint fit, which follows the downswing more closely.
+            if (lowPoint > start && stop - lowPoint >= BANDWIDTH) {
+                fit(samples, points, lowPoint, stop, split, lowPoint, fps, width, height);
+            }
             start = stop + 1;
         }
         return points;
