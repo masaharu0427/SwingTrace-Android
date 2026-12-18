@@ -34,6 +34,12 @@ class Android2503Test {
         var trace = TrajectoryFit.smooth(shown, Track.segmentBreaks(shown, fps, width, height),
                 split, end, timing.lowPoint(), fps, width, height);
         if (shown[99].point().y() >= 0 || trace[99].y() >= 0) throw new AssertionError(shown[99] + " " + trace[99]);
+        // After impact the line no longer runs on below the low point: 1.0.44 reached 984 px at
+        // 165, though every detection there is at or above the low point (935 px).
+        float low = trace[timing.lowPoint()].y() * height;
+        for (int i = timing.lowPoint() + 1; i <= timing.lowPoint() + 6; i++) {
+            if (trace[i].y() * height > low + 5) throw new AssertionError(i + " below the low point: " + trace[i]);
+        }
         System.out.println("2503.mp4: top " + timing.top() + ", color change " + split
                 + ", frame 99 at " + trace[99] + ": OK");
     }
