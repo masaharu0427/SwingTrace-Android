@@ -61,7 +61,7 @@ final class Track {
             Point reference = left == null ? right : right == null ? left : mix(left, right, (float) (i - before) / (after - before));
             var d = detections.get(i);
             Point tip = d.tip();
-            if (tip != null && (tip.x <= .003f || tip.x >= .997f || tip.y <= .003f || tip.y >= .997f)) tip = null;
+            if (atEdge(tip, width, height)) tip = null;
             // A shaft box can consistently point to the grip end. When a head
             // anchor is available, consecutive shaft estimates cannot override it.
             double tipTolerance = left != null && right != null ? .055 : .15;
@@ -135,6 +135,18 @@ final class Track {
             left = i;
         }
         return samples;
+    }
+
+    /**
+     * A shaft box cut off by the image edge, or merged with a net wire running to
+     * it (げんき1.mp4, frames 208-212), does not show where the head is, so its far
+     * corner on the edge is not used as the head.
+     */
+    static boolean atEdge(Point point, int width, int height) {
+        if (point == null) return false;
+        double margin = .012 * Math.hypot(width, height);
+        return point.x * width < margin || point.y * height < margin
+                || (1 - point.x) * width < margin || (1 - point.y) * height < margin;
     }
 
     private static int seek(Sample[] rows, int index, int step, int limit) {
@@ -267,7 +279,26 @@ final class Track {
         // (2273.mp4: frames 81 to 127), so search up to the downswing, not a fixed time.
         int limit = impact - 1;
         int tip = backTip(x, y, top, limit, lift);
+        if (tip < 0) tip = behindTip(x, y, top, limit, lift);
         return tip >= 0 ? tip : sideways(x, y, top, impact, lift, fps);
+    }
+
+    /**
+     * When the top is very high (the club points up early, げんき1.mp4), the
+     * downswing also moves away from it, so the farthest point is not a
+     * turnaround. Use the point farthest behind the player, on the side away
+     * from where the head comes down, if the head clearly went there.
+     */
+    static int behindTip(float[] x, float[] y, int top, int limit, float lift) {
+        if (limit <= top || limit >= x.length) return -1;
+        float side = Math.signum(x[top] - x[limit]);
+        if (side == 0) return -1;
+        int best = -1;
+        for (int i = top + 1; i <= limit; i++) {
+            if (y[i] - y[top] > .35f * lift) break;
+            if (best < 0 || side * x[i] > side * x[best]) best = i;
+        }
+        return best >= 0 && side * (x[best] - x[top]) >= .04f ? best : -1;
     }
 
     /**

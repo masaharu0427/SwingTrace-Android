@@ -348,6 +348,7 @@ final class Detector implements AutoCloseable {
                 if (alternate - error < .008 * diagonal
                         && pixelDistance(corners[nearest], corners[second], w, h) > .045 * diagonal) continue;
                 double cost = error / length - .2 * (shaft.score + hand.score);
+                if (Track.atEdge(corners[3 - nearest], w, h)) continue;
                 if (cost < bestCost) { bestCost = cost; best = corners[3 - nearest]; }
             }
         }
