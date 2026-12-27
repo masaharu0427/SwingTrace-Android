@@ -75,6 +75,18 @@ class SwingLineTest {
         // A pipe beside the player held the line down at 56-62.
         path = int8("pipe_0414");
         for (int i = 58; i < 63; i++) check(!path[i].seen(), "pipe " + i + " " + path[i]);
+        // The phone gave the weak head at the lower left a little more than this file has, enough to use it.
+        var text = new ArrayList<>(WebParityTest.read(Path.of("tests/host/data/int8/pipe_0414.txt.gz")));
+        for (int i = 147; i < 150; i++) {
+            var raised = new ArrayList<>(text);
+            String[] f = raised.get(1 + i).split(",", -1);
+            String[] hit = f[5].trim().split(":");
+            f[0] = hit[0]; f[1] = hit[1]; f[2] = ".2945";
+            f[5] = hit[0] + ":" + hit[1] + ":.2945";
+            raised.set(1 + i, String.join(",", f));
+            path = SwingPath.estimate(WebParityTest.detections(raised.subList(1, raised.size())), Map.of(), 30, 720, 1280);
+            check(path[i].point() == null || path[i].point().y() < 600, "lower left " + i + " " + path[i]);
+        }
         // A weak head on the shoulder while the club rests at the top.
         path = int8("faceon_rh");
         check(path[174].source() == Source.SHAFT, "shoulder " + path[174]);

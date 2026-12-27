@@ -72,7 +72,7 @@ final class SwingPath {
     }
 
     private Spot[] run(List<Found> input, Map<Integer, Pt> corrections) {
-        List<Found> found = dropBackground(dropMarks(input, diagonal), diagonal);
+        List<Found> found = dropBackground(dropMarks(input, fps, diagonal), diagonal);
         found = dropResting(found, fps, diagonal);
         found = dropMerged(fixSwappedTips(found, diagonal), diagonal);
         found = keepHeadAtShaft(found, fps, diagonal);
@@ -544,8 +544,12 @@ final class SwingPath {
      * else: a mark on the mat. The INT8 model gave it .29 once, just enough to be used, and the
      * line went down to it as if to the ball (MIYU_AID: 119). The Web version, with the larger
      * model, stays at .25 there and has no such rule.
+     *
+     * <p>Also one that the club would have to jump to: seen three times at the same place, once next
+     * to a clear head more than a tenth of the picture per frame away (Video_2025-04-14: 147-149 on
+     * the phone, at the lower left while the club comes down at the top).
      */
-    static List<Found> dropMarks(List<Found> found, double diagonal) {
+    static List<Found> dropMarks(List<Found> found, double fps, double diagonal) {
         double near = .06 * diagonal, same = .008 * diagonal;
         var marks = new ArrayList<Pt>();
         var seen = new ArrayList<TreeSet<Integer>>();
@@ -562,10 +566,23 @@ final class SwingPath {
                 seen.add(new TreeSet<>(List.of(i)));
             }
         }
+        for (int k = marks.size() - 1; k >= 0; k--) if (seen.get(k).size() < 4) marks.remove(k);
+        int reach = Math.max(2, round(.2 * fps));
+        double jump = .1 * diagonal * Math.min(1, 30 / fps);
+        for (int i = 0; i < found.size(); i++) for (Hit hit : found.get(i).heads) {
+            if (hit.score >= .5 || marks.stream().anyMatch(mark -> mark.distance(hit.point) <= same)) continue;
+            boolean jumps = false;
+            for (int j = Math.max(0, i - reach); j <= Math.min(found.size() - 1, i + reach) && !jumps; j++) {
+                Found d = found.get(j);
+                jumps = j != i && d.head != null && d.confidence >= .5 && d.head.distance(hit.point) > jump * Math.abs(i - j);
+            }
+            if (jumps && found.stream().filter(d -> d.heads.stream().anyMatch(
+                    other -> other.point.distance(hit.point) <= same)).count() >= 3) marks.add(hit.point);
+        }
         for (int k = marks.size() - 1; k >= 0; k--) {
             Pt mark = marks.get(k);
             // A place that also has a clear head at some time is on the way of the club.
-            if (seen.get(k).size() < 4 || found.stream().anyMatch(d -> d.heads.stream().anyMatch(
+            if (found.stream().anyMatch(d -> d.heads.stream().anyMatch(
                     hit -> hit.score >= .5 && hit.point.distance(mark) <= same))) marks.remove(k);
         }
         if (marks.isEmpty()) return found;
