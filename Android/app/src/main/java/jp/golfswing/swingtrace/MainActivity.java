@@ -45,12 +45,13 @@ public final class MainActivity extends Activity {
     private static final int BACKGROUND = 0xff101c21, PANEL = 0xff20363e;
     private static final int TEXT = 0xffeff7f6, MUTED = 0xffbfd2d4, ACCENT = 0xff68e5bd;
     private static final int BLUE = 0xff127eff, RED = 0xffff3024;
+    static final int YELLOW = 0xffffe31a;
     private static final int[] MODES = {480, 640, 896, 640, 480};
     private static final int COMPATIBLE_MODE = 3;
     private static final int HYBRID_MODE = 4;
     private static final String[] MODE_LABELS = {"高速", "標準", "高精度（未検出を再解析）",
             "標準（互換読み込み）", "時短（AI＋コマ間追跡）"};
-    private static final int[] COLORS = {BLUE, RED, 0xff23de65, 0xffffdf3e, 0xffffffff, 0xffff63c7};
+    private static final int[] COLORS = {BLUE, RED, 0xff23de65, YELLOW, 0xffffffff, 0xffff63c7};
     private static final String[] COLOR_LABELS = {"青", "赤", "緑", "黄", "白", "ピンク"};
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -66,8 +67,9 @@ public final class MainActivity extends Activity {
     private Track.Drawing drawing;
     private Track.Shaft shaft;
     private final ShaftPlacement shaftPlacement = new ShaftPlacement();
-    private Track.Style style = new Track.Style(BLUE, RED, 4);
-    private int mode = HYBRID_MODE, frame, splitOverride = -1, endOverride = -1, autoTop = -1;
+    private Track.Style style = new Track.Style(BLUE, RED, YELLOW, 4, true);
+    private int mode = HYBRID_MODE, frame, splitOverride = -1, impactOverride = -1, endOverride = -1;
+    private SwingCurve.Timing timing;
     // Analysis range. RANGE_AUTO finds the swing from motion; the result is kept in analyzedRange.
     private static final int RANGE_AUTO = 0, RANGE_WHOLE = 1, RANGE_MANUAL = 2;
     private static final String[] RANGE_LABELS = {"自動（スイング部分のみ）", "動画全体", "時間を指定"};
@@ -141,6 +143,7 @@ public final class MainActivity extends Activity {
                 detections = restored.results;
                 shaft = saved.shaft();
                 splitOverride = Math.max(-1, Math.min(limit, saved.split()));
+                impactOverride = Math.max(-1, Math.min(limit, saved.impact()));
                 endOverride = Math.max(-1, Math.min(limit, saved.end()));
                 corrections.putAll(saved.corrections());
                 excluded.addAll(saved.excluded());
@@ -163,7 +166,7 @@ public final class MainActivity extends Activity {
         if (clip == null || sessionId == null) return false;
         try {
             var saved = new SessionState(sessionId, clip.uri.toString(), clipName, mode, frame,
-                    splitOverride, endOverride, style, shaft, corrections, excluded,
+                    splitOverride, impactOverride, endOverride, style, shaft, corrections, excluded,
                     rangeMode, rangeStartMs, rangeEndMs,
                     analyzedRange == null ? -1 : analyzedRange.first(), analyzedRange == null ? -1 : analyzedRange.last());
             var editor = getPreferences(MODE_PRIVATE).edit().putString(PREF_SESSION, saved.encode());
@@ -387,6 +390,7 @@ public final class MainActivity extends Activity {
         shaft = null;
         shaftPlacement.reset();
         splitOverride = -1;
+        impactOverride = -1;
         endOverride = -1;
         corrections.clear();
         excluded.clear();
@@ -618,6 +622,7 @@ public final class MainActivity extends Activity {
         long started = android.os.SystemClock.elapsedRealtime();
         runJob(known == null ? "スイングの位置を探しています…" : "SwingTraceモデルを読み込んでいます…", () -> {
             Detector.resetStats();
+            HeadSupplement.resetStats();
             readNanos = 0;
             secondPass = false;
             segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = denseSegments = 0;
@@ -630,8 +635,10 @@ public final class MainActivity extends Activity {
             Analysis analysis = hybrid ? analyzeHybrid(input, storage, range)
                     : new Analysis(analyzeClip(input, storage, size, useSequentialReader, range), false);
             VideoOutput.checkCancelled();
-            if (saveResults(storage, "result", input.frameCount, analysis.results)) storage.clear(true);
-            return new Analysis(analysis.results, analysis.standardFallback, window);
+            List<Detector.Result> results = HeadSupplement.run(this, input, analysis.results, text -> updateProgress(text, 99));
+            VideoOutput.checkCancelled();
+            if (saveResults(storage, "result", input.frameCount, results)) storage.clear(true);
+            return new Analysis(results, analysis.standardFallback, window);
         }, found -> {
             detections = found.results;
             analyzedRange = found.window.range();
@@ -639,6 +646,7 @@ public final class MainActivity extends Activity {
             corrections.clear();
             excluded.clear();
             splitOverride = -1;
+            impactOverride = -1;
             endOverride = -1;
             shaftPlacement.cancel();
             refreshCorrections();
@@ -669,6 +677,8 @@ public final class MainActivity extends Activity {
                     Detector.inferences, Detector.runNanos / 1e9, Detector.prepNanos / 1e9,
                     readNanos / 1e9, Detector.THREADS,
                     Detector.backend + (Detector.useInt8 ? " / AIモデル 軽量INT8" : " / AIモデル 標準"), secondPass ? " / 標準追跡へ切替あり" : "");
+            operation += String.format(Locale.JAPAN, "\nヘッドの補完 %.1f秒: トップ付近を拡大 %dコマ（AI %d回） / 動きから %dコマ",
+                    HeadSupplement.nanos / 1e9, HeadSupplement.turned, HeadSupplement.looks, HeadSupplement.moving);
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 速い区間を全コマAI %d / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, denseSegments, failedSegments, middleCalls, middleInferences);
@@ -896,7 +906,7 @@ public final class MainActivity extends Activity {
                                        boolean sequential, boolean adaptive, Repair repair,
                                        SwingWindow.Range range) throws Exception {
         String key = (repair == null ? DetectionCache.scanKey(size, sequential, adaptive)
-                : "scan-v2-" + size + "-compat-repair-" + repair.source) + cacheSuffix(range, input.frameCount);
+                : "scan-v3-" + size + "-compat-repair-" + repair.source) + cacheSuffix(range, input.frameCount);
         var results = storage == null ? new ArrayList<Detector.Result>(input.frameCount) : storage.load(key, input.frameCount);
         int start = results.size();
         if (start == input.frameCount) return results;
@@ -953,44 +963,40 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshCorrections() {
-        samples = Track.estimate(detections, corrections, excluded, clip.fps, clip.width, clip.height);
         updateDrawing();
         refreshReview();
     }
 
     private void updateDrawing() {
-        Track.Timing timing = Track.timing(samples, clip.fps);
-        int split = splitOverride >= 0 ? splitOverride : timing.split();
-        int end = endOverride >= 0 ? endOverride : samples.length - 1;
-        Track.Sample[] displayed = Track.completeDownswing(samples, timing, split, end, clip.fps, clip.width, clip.height);
-        displayed = Track.follow(displayed, clip.fps, clip.width, clip.height);
-        if (splitOverride < 0 && timing.top() >= 0) {
-            // Judge the turnaround on the rows that are drawn, including filled gaps.
-            split = Math.max(split, Track.turnaround(displayed, timing.top(), timing.impact(), clip.fps));
-        }
-        autoTop = timing.top();
-        boolean[] breaks = Track.segmentBreaks(displayed, clip.fps, clip.width, clip.height);
-        Track.Point[] trace = TrajectoryFit.smooth(displayed, breaks, split, end, timing.lowPoint(),
-                clip.fps, clip.width, clip.height);
-        drawing = new Track.Drawing(displayed, trace, breaks, split, end, shaft, style);
+        var edits = new SwingLine.Edits(corrections, excluded, splitOverride, impactOverride, endOverride);
+        var traced = SwingLine.trace(detections, edits, clip.fps, clip.width, clip.height, shaft, style);
+        samples = traced.samples();
+        drawing = traced.drawing();
+        timing = traced.timing();
         saveSession();
     }
 
     private void refreshReview() {
         if (counter == null || samples == null) return;
         String state = switch (drawing.samples()[frame].kind()) {
-            case HEAD -> !detections.get(frame).heads().isEmpty()
-                    && detections.get(frame).heads().get(0).label() == FrameTracking.TRACKED_LABEL
-                    ? "コマ間追跡・要確認" : samples[frame].review() ? "AI検出・要確認" : "AI検出";
+            case HEAD -> {
+                var heads = detections.get(frame).heads();
+                int label = heads.isEmpty() ? 1 : heads.get(0).label();
+                yield label == FrameTracking.TRACKED_LABEL ? "コマ間追跡・要確認"
+                        : label == HeadSupplement.MOTION_LABEL ? "映像の動きから検出・要確認"
+                        : samples[frame].review() ? "AI検出・要確認" : "AI検出";
+            }
             case SHAFT -> "シャフトから推定";
-            case ESTIMATE, DOWNSWING_ESTIMATE -> "補間";
+            case ESTIMATE -> "補間";
             case MISSING -> "未検出";
             case MANUAL -> "手動修正済み";
             case EXCLUDED -> "除外";
         };
         String split = drawing.split() < 0 ? "" : splitOverride >= 0
                 ? "  ·  色切替 " + (drawing.split() + 1) + "（手動）"
-                : "  ·  色切替 " + (drawing.split() + 1) + "（自動・最高点 " + (autoTop + 1) + "）";
+                : "  ·  色切替 " + (drawing.split() + 1) + "（自動・最高点 " + (timing.top() + 1) + "）";
+        if (drawing.impact() >= 0) split += "  ·  フォロー " + (drawing.impact() + 1)
+                + (impactOverride >= 0 ? "（手動）" : "（自動）");
         counter.setText((frame + 1) + " / " + samples.length + " コマ  ·  " + state + split);
         updateShaftPrompt();
         if (frameView != null) frameView.invalidate();
@@ -1097,8 +1103,7 @@ public final class MainActivity extends Activity {
 
     private void setShaft(Track.Shaft value) {
         shaft = value;
-        drawing = new Track.Drawing(drawing.samples(), drawing.trace(), drawing.breaks(),
-                drawing.split(), drawing.end(), shaft, drawing.style());
+        drawing = drawing.with(shaft);
         saveSession();
     }
 
@@ -1131,23 +1136,34 @@ public final class MainActivity extends Activity {
     /** Copies the per-frame head positions so that the timing can be reproduced off the device. */
     private void copyTrackData() {
         if (samples == null || drawing == null) return;
-        Track.Timing timing = Track.timing(samples, clip.fps);
         var text = new StringBuilder();
         text.append("SwingTrace ").append(versionName())
                 .append(String.format(Locale.US, " fps=%.3f size=%dx%d", clip.fps, clip.width, clip.height))
                 .append(" top=").append(timing.top()).append(" split=").append(timing.split())
                 .append(" drawnSplit=").append(drawing.split()).append(" override=").append(splitOverride)
-                .append(" impact=").append(timing.impact()).append(" low=").append(timing.lowPoint())
+                .append(" follow=").append(drawing.impact()).append(" followOverride=").append(impactOverride)
+                .append(" impact=").append(timing.impact()).append(" hidden=").append(timing.occluded() ? timing.end() : -1)
                 .append(" end=").append(drawing.end()).append('\n');
-        text.append("frame,kind,review,x,y,drawnKind,drawnX,drawnY\n");
+        text.append("frame,kind,review,x,y,drawnKind,drawnX,drawnY,tipX,tipY,heads,shafts\n");
         Track.Sample[] drawn = drawing.samples();
         for (int i = 0; i < samples.length; i++) {
             Track.Sample a = samples[i], b = drawn[i];
             text.append(i).append(',').append(a.kind()).append(',').append(a.review() ? 1 : 0).append(',')
                     .append(a.point() == null ? "" : String.format(Locale.US, "%.4f,%.4f", a.point().x(), a.point().y()))
                     .append(a.point() == null ? "," : "").append(',').append(b.kind()).append(',')
-                    .append(b.point() == null ? "," : String.format(Locale.US, "%.4f,%.4f", b.point().x(), b.point().y()))
-                    .append('\n');
+                    .append(b.point() == null ? "," : String.format(Locale.US, "%.4f,%.4f", b.point().x(), b.point().y()));
+            // Everything the detector saw, so that the line can be drawn again off the device.
+            Detector.Result seen = detections.get(i);
+            text.append(',').append(seen.tip() == null ? "," : String.format(Locale.US, "%.4f,%.4f", seen.tip().x(), seen.tip().y()));
+            text.append(',');
+            for (Detector.Hit hit : seen.heads()) {
+                text.append(String.format(Locale.US, "%.4f:%.4f:%.2f:%d ", hit.x(), hit.y(), hit.score(), hit.label()));
+            }
+            text.append(',');
+            for (Detector.Hit hit : seen.shafts()) {
+                text.append(String.format(Locale.US, "%.4f:%.4f:%.4f:%.4f ", hit.x(), hit.y(), hit.w(), hit.h()));
+            }
+            text.append('\n');
         }
         var clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         clipboard.setPrimaryClip(android.content.ClipData.newPlainText("SwingTrace軌道データ", text));
@@ -1156,19 +1172,26 @@ public final class MainActivity extends Activity {
     }
 
     private void trackSettings() {
-        String[] settings = {"色切り替えをこのコマに設定", "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
-                "切り替え前の色", "切り替え後の色", "線の太さ", "軌道データをコピー（確認用）"};
+        String[] settings = {"このコマからダウンスイングの色にする", "このコマからフォローの色にする",
+                "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
+                "バックスイングの色", "ダウンスイングの色", "フォローの色", "線の太さ",
+                "フォローで体に隠れた部分の点線  " + (style.dashed() ? "オン" : "オフ"), "軌道データをコピー（確認用）"};
         new AlertDialog.Builder(this).setTitle("軌道の設定（" + versionName() + "）").setItems(settings, (dialog, choice) -> {
-            if (choice == 6) {
-                copyTrackData();
-                return;
-            }
             switch (choice) {
-                case 0 -> splitOverride = frame;
-                case 1 -> endOverride = frame;
-                case 2 -> { splitOverride = -1; endOverride = -1; }
-                case 3, 4 -> chooseColor(choice == 3);
-                case 5 -> chooseWidth();
+                case 0 -> splitOverride = Math.max(0, frame - 1);
+                case 1 -> {
+                    if (drawing.split() < 0 || frame - 1 <= drawing.split()) {
+                        status.setText("フォローの色は、ダウンスイングの色に変わったあとのコマで設定してください。");
+                        return;
+                    }
+                    impactOverride = frame - 1;
+                }
+                case 2 -> endOverride = frame;
+                case 3 -> { splitOverride = -1; impactOverride = -1; endOverride = -1; }
+                case 4, 5, 6 -> { chooseColor(choice - 4); return; }
+                case 7 -> { chooseWidth(); return; }
+                case 8 -> style = style.dashed(!style.dashed());
+                case 9 -> { copyTrackData(); return; }
                 default -> throw new IllegalStateException();
             }
             updateDrawing();
@@ -1177,11 +1200,11 @@ public final class MainActivity extends Activity {
         }).setNegativeButton("閉じる", null).show();
     }
 
-    private void chooseColor(boolean before) {
-        new AlertDialog.Builder(this).setTitle(before ? "切り替え前の色" : "切り替え後の色")
+    private void chooseColor(int phase) {
+        String[] titles = {"バックスイングの色", "ダウンスイングの色", "フォローの色"};
+        new AlertDialog.Builder(this).setTitle(titles[phase])
                 .setItems(COLOR_LABELS, (dialog, choice) -> {
-                    style = before ? new Track.Style(COLORS[choice], style.after(), style.width())
-                            : new Track.Style(style.before(), COLORS[choice], style.width());
+                    style = style.color(phase, COLORS[choice]);
                     updateDrawing();
                     refreshReview();
                 }).show();
@@ -1192,7 +1215,7 @@ public final class MainActivity extends Activity {
         String[] names = {"2 px", "4 px", "6 px", "8 px", "12 px", "16 px"};
         new AlertDialog.Builder(this).setTitle("線の太さ（短辺1,080 px換算）")
                 .setItems(names, (dialog, choice) -> {
-                    style = new Track.Style(style.before(), style.after(), widths[choice]);
+                    style = style.width(widths[choice]);
                     updateDrawing();
                     refreshReview();
                 }).show();
