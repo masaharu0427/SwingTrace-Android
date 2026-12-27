@@ -149,6 +149,13 @@ public final class MainActivity extends Activity {
                 excluded.addAll(saved.excluded());
                 refreshCorrections();
                 operation = "前回の解析結果を復元しました。";
+                if (!corrections.isEmpty() || !excluded.isEmpty()) {
+                    operation += "\n手動で修正・除外したコマが " + (corrections.size() + excluded.size()) + "個あります。";
+                }
+                // Results from before 1.0.46 hold no shaft boxes, and no second look was taken.
+                if (detections.stream().allMatch(result -> result.shafts().isEmpty())) {
+                    operation += "\n以前のバージョンの解析結果です。「もう一度自動追跡」で新しい検出が使われます。";
+                }
             } else {
                 operation = canResumeAnalysis() ? "前回の続きから解析できます。" : "前回選んだ動画を復元しました。";
             }
@@ -678,7 +685,7 @@ public final class MainActivity extends Activity {
                     readNanos / 1e9, Detector.THREADS,
                     Detector.backend + (Detector.useInt8 ? " / AIモデル 軽量INT8" : " / AIモデル 標準"), secondPass ? " / 標準追跡へ切替あり" : "");
             operation += String.format(Locale.JAPAN, "\nヘッドの補完 %.1f秒: トップ付近を拡大 %dコマ（AI %d回） / 動きから %dコマ",
-                    HeadSupplement.nanos / 1e9, HeadSupplement.turned, HeadSupplement.looks, HeadSupplement.moving);
+                    HeadSupplement.nanos / 1e9, HeadSupplement.turned, HeadSupplement.looks, HeadSupplement.moving) + HeadSupplement.skipped;
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 速い区間を全コマAI %d / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, denseSegments, failedSegments, middleCalls, middleInferences);
@@ -1068,12 +1075,49 @@ public final class MainActivity extends Activity {
                 setShaft(shaftPlacement.change(shaft, placed));
                 shaftPlacement.adjust(placed);
             }
+        } else if (farFromLine(point)) {
+            // A finger resting on the picture put a head at the feet and pulled the line down (2554.mp4).
+            int index = frame;
+            new AlertDialog.Builder(this).setTitle("ヘッド位置の修正")
+                    .setMessage((index + 1) + "コマ目のヘッドを、今の位置から大きく離れたところへ動かします。よろしいですか？")
+                    .setNegativeButton("やめる", null)
+                    .setPositiveButton("動かす", (dialog, which) -> correct(index, point)).show();
         } else {
-            excluded.remove(frame);
-            corrections.put(frame, point);
-            refreshCorrections();
+            correct(frame, point);
         }
         refreshReview();
+    }
+
+    private void correct(int index, Track.Point point) {
+        if (samples == null || index >= samples.length) return;
+        excluded.remove(index);
+        corrections.put(index, point);
+        refreshCorrections();
+    }
+
+    private boolean farFromLine(Track.Point point) {
+        Track.Point current = drawing.samples()[frame].point();
+        return current != null && Math.hypot((point.x() - current.x()) * clip.width, (point.y() - current.y()) * clip.height)
+                > .08 * Math.hypot(clip.width, clip.height);
+    }
+
+    private void clearCorrections() {
+        if (corrections.isEmpty() && excluded.isEmpty()) {
+            status.setText("手動で修正・除外したコマはありません。");
+            return;
+        }
+        var frames = new java.util.TreeSet<>(corrections.keySet());
+        frames.addAll(excluded);
+        var numbers = new StringBuilder();
+        for (int i : frames) numbers.append(numbers.length() == 0 ? "" : "、").append(i + 1);
+        new AlertDialog.Builder(this).setTitle("手動の修正をすべて消す")
+                .setMessage("修正・除外したコマ: " + numbers + "\n自動の軌道に戻しますか？")
+                .setNegativeButton("やめる", null)
+                .setPositiveButton("戻す", (dialog, which) -> {
+                    corrections.clear();
+                    excluded.clear();
+                    refreshCorrections();
+                }).show();
     }
 
     private void shaftSettings() {
@@ -1175,7 +1219,7 @@ public final class MainActivity extends Activity {
         String[] settings = {"このコマからダウンスイングの色にする", "このコマからフォローの色にする",
                 "描画終了をこのコマに設定", "切り替え・終了を自動に戻す",
                 "バックスイングの色", "ダウンスイングの色", "フォローの色", "線の太さ",
-                "フォローで体に隠れた部分の点線  " + (style.dashed() ? "オン" : "オフ"), "軌道データをコピー（確認用）"};
+                "フォローで体に隠れた部分の点線  " + (style.dashed() ? "オン" : "オフ"), "手動の修正をすべて消す（" + (corrections.size() + excluded.size()) + "コマ）", "軌道データをコピー（確認用）"};
         new AlertDialog.Builder(this).setTitle("軌道の設定（" + versionName() + "）").setItems(settings, (dialog, choice) -> {
             switch (choice) {
                 case 0 -> splitOverride = Math.max(0, frame - 1);
@@ -1191,7 +1235,8 @@ public final class MainActivity extends Activity {
                 case 4, 5, 6 -> { chooseColor(choice - 4); return; }
                 case 7 -> { chooseWidth(); return; }
                 case 8 -> style = style.dashed(!style.dashed());
-                case 9 -> { copyTrackData(); return; }
+                case 9 -> { clearCorrections(); return; }
+                case 10 -> { copyTrackData(); return; }
                 default -> throw new IllegalStateException();
             }
             updateDrawing();

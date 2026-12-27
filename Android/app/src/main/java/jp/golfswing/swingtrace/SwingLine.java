@@ -82,6 +82,10 @@ final class SwingLine {
         // high to end the downswing there (miyu.mp4: 220-224), but it is hidden all the same.
         int downswingEnd = timing.occluded() ? timing.end() : timing.impact();
         var hidden = downswingEnd < 0 ? null : SwingCurve.hidden(path, downswingEnd, fps, height);
+        // Dashes are for the follow-through: at the ball the head is only blurred (2554.mp4).
+        if (hidden != null && impact >= hidden.first()) {
+            hidden = impact < hidden.last() ? new SwingCurve.Range(impact + 1, hidden.last()) : null;
+        }
         if (style.dashed() && hidden != null && hidden.last() < end) {
             double stroke = Track.Renderer.stroke(style, width, height);
             lines.putAll(SwingCurve.dashes(curves, hidden, DASH * stroke, GAP * stroke));

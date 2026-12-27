@@ -51,6 +51,7 @@ class SwingLineTest {
             else dashes += line.getValue().size();
         }
         check(first > 0 && dashes > 10, "dashes " + dashes);
+        for (int i = 0; i <= drawing.impact(); i++) check(drawing.lines().getOrDefault(i, List.of(new float[0])).size() == 1, "dashes before impact");
         var solid = SwingLine.trace(results, SwingLine.Edits.NONE, 30, width, height, null, STYLE.dashed(false)).drawing();
         check(solid.lines().values().stream().allMatch(l -> l.size() == 1), "dashes switched off");
         check(solid.lastTraceFrame() > last, "draws the follow-through");
