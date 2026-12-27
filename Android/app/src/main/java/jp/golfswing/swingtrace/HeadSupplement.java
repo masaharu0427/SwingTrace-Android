@@ -24,10 +24,13 @@ final class HeadSupplement {
     // Shown after the analysis. Written by the worker thread only.
     static int looks, turned, moving;
     static long nanos;
+    /** Why a step was left out, for the editor; empty if all went well. */
+    static String skipped = "";
 
     static void resetStats() {
         looks = turned = moving = 0;
         nanos = 0;
+        skipped = "";
     }
 
     private HeadSupplement() {}
@@ -51,6 +54,7 @@ final class HeadSupplement {
             throw cancelled;
         } catch (Exception failure) {
             android.util.Log.w("SwingTrace", "Second look at the top skipped", failure);
+            skipped += "\n※トップ付近の再検出はできませんでした（" + failure.getClass().getSimpleName() + "）";
         }
         try {
             // Up to twice this many frames before and after each one are compared at a time.
@@ -61,11 +65,14 @@ final class HeadSupplement {
                 var more = SwingMotion.findFollowHeads(frames, info, SwingMotion.fillBlurredHeads(frames, info, found));
                 moving = changed(found, more);
                 results = apply(results, found, more, MOTION_LABEL, width, height);
+            } else {
+                skipped += "\n※動きからの検出は、メモリが足りないため省きました。";
             }
         } catch (InterruptedException cancelled) {
             throw cancelled;
         } catch (Exception failure) {
             android.util.Log.w("SwingTrace", "Blurred heads were not filled", failure);
+            skipped += "\n※動きからの検出はできませんでした（" + failure.getClass().getSimpleName() + "）";
         }
         nanos = System.nanoTime() - started;
         return results;
