@@ -7,7 +7,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-record SessionState(String id, String uri, String name, int mode, int frame, int split, int end,
+record SessionState(String id, String uri, String name, int mode, int frame, int split, int impact, int end,
                     Track.Style style, Track.Shaft shaft, Map<Integer, Track.Point> corrections, Set<Integer> excluded,
                     int rangeMode, int rangeStartMs, int rangeEndMs, int analyzedFirst, int analyzedLast) {
 
@@ -26,8 +26,10 @@ record SessionState(String id, String uri, String name, int mode, int frame, int
         JSONArray line = data.optJSONArray("shaft");
         Track.Shaft shaft = line == null ? null : new Track.Shaft(line.getInt(0), readPoint(line, 1), readPoint(line, 3));
         return new SessionState(id, data.getString("uri"), data.getString("name"), data.getInt("mode"),
-                data.getInt("frame"), data.getInt("split"), data.getInt("end"),
-                new Track.Style(data.getInt("before"), data.getInt("after"), data.getInt("width")),
+                data.getInt("frame"), data.getInt("split"), data.optInt("impact", -1), data.getInt("end"),
+                // The follow-through color, its first frame and the dashes were added in 1.0.46.
+                new Track.Style(data.getInt("before"), data.getInt("after"), data.optInt("follow", MainActivity.YELLOW),
+                        data.getInt("width"), data.optBoolean("dashed", true)),
                 shaft, points, excluded,
                 // Added in 1.0.28. Older saved sessions fall back to the automatic swing range.
                 data.optInt("rangeMode", 0), data.optInt("rangeStartMs", -1), data.optInt("rangeEndMs", -1),
@@ -40,8 +42,9 @@ record SessionState(String id, String uri, String name, int mode, int frame, int
             entries.put(writePoint(new JSONArray().put(correction.getKey()), correction.getValue()));
         }
         JSONObject data = new JSONObject().put("id", id).put("uri", uri).put("name", name).put("mode", mode)
-                .put("frame", frame).put("split", split).put("end", end)
-                .put("before", style.before()).put("after", style.after()).put("width", style.width())
+                .put("frame", frame).put("split", split).put("impact", impact).put("end", end)
+                .put("before", style.before()).put("after", style.after()).put("follow", style.follow())
+                .put("width", style.width()).put("dashed", style.dashed())
                 .put("corrections", entries).put("excluded", new JSONArray(excluded))
                 .put("rangeMode", rangeMode).put("rangeStartMs", rangeStartMs).put("rangeEndMs", rangeEndMs)
                 .put("analyzedFirst", analyzedFirst).put("analyzedLast", analyzedLast);

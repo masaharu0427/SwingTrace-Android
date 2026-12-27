@@ -13,7 +13,9 @@ import java.util.List;
 
 /** Saves complete batches atomically so an interrupted write keeps the last usable batch. */
 final class DetectionCache {
-    private static final int FORMAT = 1;
+    /** Format 1 (until 1.0.45) had no shaft boxes. Its finished results can still be opened. */
+    private static final int FORMAT = 2, WITHOUT_SHAFTS = 1;
+    private static final int MOST_HITS = 64;
     private final File directory;
 
     DetectionCache(File root, String session) {
@@ -32,7 +34,7 @@ final class DetectionCache {
     }
 
     static String scanKey(int size, boolean sequential, boolean adaptive) {
-        return "scan-v2-" + size + (sequential ? "-seq" : "-compat")
+        return "scan-v3-" + size + (sequential ? "-seq" : "-compat")
                 + (adaptive ? "-adaptive" : "-full");
     }
 
@@ -58,25 +60,44 @@ final class DetectionCache {
             File file = new File(directory, name + ".bin");
             if (!file.isFile()) return frames;
             try (var stream = new DataInputStream(new BufferedInputStream(Files.newInputStream(file.toPath())))) {
-                if (stream.readInt() != FORMAT || stream.readInt() != frameCount) return frames;
+                int format = stream.readInt();
+                if (format != FORMAT && format != WITHOUT_SHAFTS || stream.readInt() != frameCount) return frames;
                 int count = stream.readInt();
                 if (count < 0 || count > frameCount) return frames;
                 for (int i = 0; i < count; i++) {
                     Track.Point tip = stream.readBoolean() ? new Track.Point(stream.readFloat(), stream.readFloat()) : null;
-                    int hitCount = stream.readUnsignedByte();
-                    if (hitCount > 12) throw new IOException("Invalid detector result");
-                    var hits = new ArrayList<Detector.Hit>(hitCount);
-                    for (int j = 0; j < hitCount; j++) {
-                        hits.add(new Detector.Hit(stream.readFloat(), stream.readFloat(), stream.readFloat(),
-                                stream.readFloat(), stream.readFloat(), stream.readInt()));
-                    }
-                    frames.add(new Detector.Result(hits, tip));
+                    var hits = readHits(stream);
+                    frames.add(new Detector.Result(hits, tip, format == FORMAT ? readHits(stream) : List.of()));
                 }
                 if (stream.read() != -1) frames.clear();
             } catch (IOException failure) {
                 frames.clear();
             }
             return frames;
+        }
+    }
+
+    private static List<Detector.Hit> readHits(DataInputStream stream) throws IOException {
+        int count = stream.readUnsignedByte();
+        if (count > MOST_HITS) throw new IOException("Invalid detector result");
+        var hits = new ArrayList<Detector.Hit>(count);
+        for (int i = 0; i < count; i++) {
+            hits.add(new Detector.Hit(stream.readFloat(), stream.readFloat(), stream.readFloat(),
+                    stream.readFloat(), stream.readFloat(), stream.readInt()));
+        }
+        return hits;
+    }
+
+    private static void writeHits(DataOutputStream stream, List<Detector.Hit> hits) throws IOException {
+        if (hits.size() > MOST_HITS) hits = hits.subList(0, MOST_HITS);
+        stream.writeByte(hits.size());
+        for (Detector.Hit hit : hits) {
+            stream.writeFloat(hit.x());
+            stream.writeFloat(hit.y());
+            stream.writeFloat(hit.w());
+            stream.writeFloat(hit.h());
+            stream.writeFloat(hit.score());
+            stream.writeInt(hit.label());
         }
     }
 
@@ -97,15 +118,8 @@ final class DetectionCache {
                             stream.writeFloat(tip.x());
                             stream.writeFloat(tip.y());
                         }
-                        stream.writeByte(result.heads().size());
-                        for (Detector.Hit hit : result.heads()) {
-                            stream.writeFloat(hit.x());
-                            stream.writeFloat(hit.y());
-                            stream.writeFloat(hit.w());
-                            stream.writeFloat(hit.h());
-                            stream.writeFloat(hit.score());
-                            stream.writeInt(hit.label());
-                        }
+                        writeHits(stream, result.heads());
+                        writeHits(stream, result.shafts());
                     }
                 }
                 Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);

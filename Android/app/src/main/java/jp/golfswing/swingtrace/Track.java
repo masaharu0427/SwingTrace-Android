@@ -9,6 +9,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+/**
+ * Values shared by the editor, and the rules by which the analysis decides whether to look again
+ * at some frames. The drawn line itself comes from {@link SwingLine}.
+ */
 final class Track {
     record Point(float x, float y) {
         Point plus(Point p) { return new Point(x + p.x, y + p.y); }
@@ -16,23 +20,32 @@ final class Track {
         Point times(float s) { return new Point(s * x, s * y); }
         float distance(Point p) { return (float) Math.hypot(x - p.x, y - p.y); }
         Point clip() { return new Point(Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))); }
-        /**
-         * Filled points may leave the picture: the head goes above the top edge at the top of
-         * a long backswing and finish (2503.mp4, frames 94-105 and 189-193). Clamping them to
-         * the edge drew a line along it, so only far-off values are limited; the drawing clips.
-         */
-        Point loose() { return new Point(Math.max(-.25f, Math.min(1.25f, x)), Math.max(-.25f, Math.min(1.25f, y))); }
         boolean inside() { return x >= 0 && x <= 1 && y >= 0 && y <= 1; }
     }
-    enum Kind { HEAD, SHAFT, ESTIMATE, DOWNSWING_ESTIMATE, MISSING, MANUAL, EXCLUDED }
+    enum Kind { HEAD, SHAFT, ESTIMATE, MISSING, MANUAL, EXCLUDED }
     record Sample(Point point, Kind kind, boolean review) {}
     record Shaft(int start, Point first, Point second) {}
-    record Style(int before, int after, int width) {}
-    record Drawing(Sample[] samples, Point[] trace, boolean[] breaks, int split, int end, Shaft shaft, Style style) {
+    /** Colors of the backswing, the downswing and the follow-through. */
+    record Style(int before, int after, int follow, int width, boolean dashed) {
+        Style color(int phase, int color) {
+            return new Style(phase == 0 ? color : before, phase == 1 ? color : after, phase == 2 ? color : follow, width, dashed);
+        }
+        Style width(int value) { return new Style(before, after, follow, value, dashed); }
+        Style dashed(boolean value) { return new Style(before, after, follow, width, value); }
+    }
+    /**
+     * {@code lines}: per frame the curves (or dashes) that end there, as {x0, y0, x1, y1, ...}.
+     * The color changes after {@code split} and after {@code impact}; -1 for no change.
+     */
+    record Drawing(Sample[] samples, java.util.TreeMap<Integer, List<float[]>> lines, int split, int impact, int end,
+                   Shaft shaft, Style style) {
+        Drawing with(Shaft other) { return new Drawing(samples, lines, split, impact, end, other, style); }
+        int phase(int frame) { return split < 0 || frame <= split ? 0 : impact >= 0 && frame > impact ? 2 : 1; }
         int lastTraceFrame() {
-            for (int i = Math.min(end, samples.length - 1); i >= 1; i--) {
-                Point a = samples[i - 1].point, b = samples[i].point;
-                if (!breaks[i] && a != null && b != null && a.distance(b) > .0005f) return i;
+            for (int i : lines.descendingKeySet()) {
+                for (float[] line : lines.get(i)) {
+                    if (Math.hypot(line[line.length - 2] - line[0], line[line.length - 1] - line[1]) > .0005) return i;
+                }
             }
             return -1;
         }
@@ -149,7 +162,7 @@ final class Track {
             if (left >= 0 && i - left <= gap + 1
                     && distance(samples[left].point, samples[i].point, width, height)
                         <= diagonal * Math.min(.34, (i - left) * .11)) {
-                bridge(samples, left, i, false);
+                bridge(samples, left, i);
             }
             left = i;
         }
@@ -241,40 +254,6 @@ final class Track {
             return new Timing(split, end, impact, addressPoint, lowPoint, top);
         }
         return new Timing(-1, end, -1, null, -1);
-    }
-
-    /**
-     * Finds the color change from the highest point on the given rows. The
-     * editor calls this with the gap-filled rows that are actually drawn, so a
-     * tip filled by interpolation is found as well.
-     */
-    static int turnaround(Sample[] rows, int top, int impact, double fps) {
-        if (top < 0 || impact <= top || top >= rows.length) return top;
-        int end = Math.min(rows.length - 1, impact);
-        int first = -1;
-        for (int i = 0; i <= end; i++) if (rows[i].point != null) { first = i; break; }
-        if (first < 0 || first > top) return top;
-        while (end > top && rows[end].point == null) end--;
-        float[] x = new float[rows.length], y = new float[rows.length];
-        for (int left = first, right; left < end; left = right) {
-            right = left + 1;
-            while (right < end && rows[right].point == null) right++;
-            if (rows[right].point == null) return top;
-            for (int i = left; i < right; i++) {
-                Point p = mix(rows[left].point, rows[right].point, (float) (i - left) / (right - left));
-                x[i] = p.x;
-                y[i] = p.y;
-            }
-        }
-        x[end] = rows[end].point.x;
-        y[end] = rows[end].point.y;
-        int radius = Math.max(1, (int) Math.round(fps * .035));
-        float[] sx = average(x, first, end, radius), sy = average(y, first, end, radius);
-        float[] address = Arrays.copyOfRange(sy, first, Math.min(end + 1, first + Math.max(3, (int) Math.round(fps * .16))));
-        Arrays.sort(address);
-        float lift = address[address.length / 2] - sy[top];
-        if (lift <= 0) return top;
-        return turnaround(sx, sy, top, Math.min(impact, end + 1), lift, fps);
     }
 
     private static float[] average(float[] values, int first, int end, int radius) {
@@ -485,90 +464,10 @@ final class Track {
 
     private static boolean direct(Sample row) { return row.kind == Kind.HEAD || row.kind == Kind.MANUAL; }
 
-    static Sample[] completeDownswing(Sample[] input, Timing timing, int split, int end,
-                                     double fps, int width, int height) {
-        int low = timing.lowPoint;
-        if (split < 0 || low <= split) return input;
-        int maxMissing = Math.max(1, (int) Math.round(fps * .067));
-        int start = Math.max(split, low - (int) Math.ceil(fps * .30));
-        int stop = Math.min(low, end);
-        double diagonal = Math.hypot(width, height);
-        Sample[] rows = input;
-        for (int left = start; left + 2 <= stop; left++) {
-            Sample a = input[left];
-            if (a.kind != Kind.HEAD || a.review || input[left + 1].kind != Kind.MISSING) continue;
-            int right = left + 2;
-            while (right <= stop && right - left <= maxMissing && input[right].kind == Kind.MISSING) right++;
-            if (right > stop) break;
-            Sample b = input[right];
-            if (b.kind != Kind.HEAD || b.review || b.point.y <= a.point.y || b.point.y > input[low].point.y) continue;
-            int span = right - left;
-            double maxDistance = diagonal * Math.min(.48, .23 * span * 30 / fps);
-            if (distance(a.point, b.point, width, height) > maxDistance) continue;
-            if (rows == input) rows = input.clone();
-            Point chord = b.point.minus(a.point);
-            Point prior = left > split ? input[left - 1].point : null;
-            Point next = right < stop ? input[right + 1].point : null;
-            Point entry = prior == null ? chord : gapTangent(a.point.minus(prior), chord, width, height);
-            Point exit = next == null ? chord : gapTangent(next.minus(b.point), chord, width, height);
-            for (int i = left + 1; i < right; i++) {
-                float t = (float) (i - left) / span;
-                Point point = hermite(a.point, b.point, entry, exit, t);
-                rows[i] = new Sample(point.loose(), Kind.DOWNSWING_ESTIMATE, true);
-            }
-        }
-        return rows;
-    }
-
-    private static Point gapTangent(Point direction, Point chord, int width, int height) {
-        double speed = Math.hypot(direction.x * width, direction.y * height);
-        if (speed < 1) return chord;
-        float scale = (float) (Math.hypot(chord.x * width, chord.y * height) / speed);
-        // Keep the neighboring direction and limit each slope so the arc stays within the anchors.
-        return new Point(boundedSlope(direction.x * scale, chord.x), boundedSlope(direction.y * scale, chord.y));
-    }
-
-    private static float boundedSlope(float slope, float chord) {
-        if (slope * chord <= 0) return 0;
-        return Math.copySign(Math.min(Math.abs(slope), 2 * Math.abs(chord)), chord);
-    }
-
-    static Sample[] follow(Sample[] input, double fps, int width, int height) {
-        Sample[] rows = input.clone();
-        int left = -1;
-        for (int i = 0; i < rows.length; i++) {
-            if (rows[i].kind == Kind.EXCLUDED) { left = -1; continue; }
-            if (rows[i].point == null) continue;
-            if (left >= 0 && i > left + 1 && !jump(rows[left], rows[i], i - left, fps, width, height)) {
-                bridge(rows, left, i, true);
-            }
-            left = i;
-        }
-        return rows;
-    }
-
-    private static void bridge(Sample[] rows, int left, int right, boolean curved) {
-        Point a = rows[left].point, b = rows[right].point;
-        Point delta = b.minus(a);
-        int span = right - left;
-        Point v0 = delta, v1 = delta;
-        if (curved && left > 0 && rows[left - 1].point != null) v0 = a.minus(rows[left - 1].point).times(span);
-        if (curved && right + 1 < rows.length && rows[right + 1].point != null) v1 = rows[right + 1].point.minus(b).times(span);
-        float cap = Math.max(.01f, 2.4f * a.distance(b));
-        Point zero = new Point(0, 0);
-        v0 = v0.times(Math.min(1, cap / Math.max(1e-6f, v0.distance(zero))));
-        v1 = v1.times(Math.min(1, cap / Math.max(1e-6f, v1.distance(zero))));
+    private static void bridge(Sample[] rows, int left, int right) {
         for (int i = left + 1; i < right; i++) {
-            float t = (float) (i - left) / span;
-            Point p = curved ? hermite(a, b, v0, v1, t) : mix(a, b, t);
-            rows[i] = new Sample(p.loose(), Kind.ESTIMATE, true);
+            rows[i] = new Sample(mix(rows[left].point, rows[right].point, (float) (i - left) / (right - left)), Kind.ESTIMATE, true);
         }
-    }
-
-    private static Point hermite(Point a, Point b, Point entry, Point exit, float t) {
-        float u = 1 - t;
-        return a.times((1 + 2 * t) * u * u).plus(entry.times(t * u * u))
-                .plus(b.times((3 - 2 * t) * t * t)).minus(exit.times(t * t * u));
     }
 
     record Quality(boolean turn, int jumps, int heads, double span) {
@@ -619,10 +518,7 @@ final class Track {
     static boolean[] segmentBreaks(Sample[] samples, double fps, int width, int height) {
         boolean[] breaks = new boolean[samples.length];
         for (int i = 1; i < samples.length; i++) {
-            Sample previous = samples[i - 1], current = samples[i];
-            if (previous.kind != Kind.DOWNSWING_ESTIMATE && current.kind != Kind.DOWNSWING_ESTIMATE) {
-                breaks[i] = jump(previous, current, 1, fps, width, height);
-            }
+            breaks[i] = jump(samples[i - 1], samples[i], 1, fps, width, height);
         }
         return breaks;
     }
@@ -645,24 +541,18 @@ final class Track {
         return a != null && b != null && distance(a, b, w, h) <= bound;
     }
 
-    private static Point tangent(Point incoming, Point outgoing) {
-        return new Point(tangent(incoming.x, outgoing.x), tangent(incoming.y, outgoing.y));
-    }
-
-    private static float tangent(float incoming, float outgoing) {
-        // Limit the slope to the local motion, so the cubic stays inside the
-        // endpoints' bounds even when the club changes direction.
-        return incoming * outgoing > 0 ? 2 * incoming * outgoing / (incoming + outgoing) : 0;
-    }
-
     static final class Renderer {
         private final Drawing drawing;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path before = new Path(), after = new Path();
+        private final Path[] phases = {new Path(), new Path(), new Path()};
         private final RectF bounds = new RectF();
         private int rendered;
 
         Renderer(Drawing drawing) { this.drawing = drawing; }
+
+        static float stroke(Style style, float width, float height) {
+            return Math.max(2.5f, style.width * Math.min(width, height) / 1080f);
+        }
 
         void draw(Canvas canvas, RectF area, int frame) {
             draw(canvas, area, frame, drawing.shaft);
@@ -671,26 +561,19 @@ final class Track {
         void draw(Canvas canvas, RectF area, int frame, Shaft shaft) {
             if (area.isEmpty()) return;
             if (frame < rendered || !bounds.equals(area)) {
-                before.rewind();
-                after.rewind();
+                for (Path path : phases) path.rewind();
                 rendered = 0;
                 bounds.set(area);
             }
             int end = Math.min(frame, drawing.end);
-            Point[] trace = drawing.trace;
             for (int i = rendered + 1; i <= end; i++) {
-                Point a = trace[i - 1], b = trace[i];
-                if (drawing.breaks[i] || a == null || b == null) continue;
-                Point prev = i >= 2 && !drawing.breaks[i - 1] ? trace[i - 2] : null;
-                Point next = i < drawing.end && !drawing.breaks[i + 1] ? trace[i + 1] : null;
-                Point step = b.minus(a);
-                Point incoming = prev == null ? step : tangent(a.minus(prev), step);
-                Point outgoing = next == null ? step : tangent(step, next.minus(b));
-                Point c = a.plus(incoming.times(1f / 3));
-                Point d = b.minus(outgoing.times(1f / 3));
-                Path path = drawing.split >= 0 && i > drawing.split ? after : before;
-                path.moveTo(x(area, a), y(area, a));
-                path.cubicTo(x(area, c), y(area, c), x(area, d), y(area, d), x(area, b), y(area, b));
+                for (float[] line : drawing.lines.getOrDefault(i, List.of())) {
+                    Path path = phases[drawing.phase(i)];
+                    path.moveTo(area.left + line[0] * area.width(), area.top + line[1] * area.height());
+                    for (int k = 2; k < line.length; k += 2) {
+                        path.lineTo(area.left + line[k] * area.width(), area.top + line[k + 1] * area.height());
+                    }
+                }
             }
             rendered = Math.max(0, end);
             canvas.save();
@@ -698,16 +581,16 @@ final class Track {
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
-            float stroke = Math.max(2.5f, drawing.style.width * Math.min(area.width(), area.height()) / 1080f);
+            float stroke = stroke(drawing.style, area.width(), area.height());
             paint.setStrokeWidth(stroke + 2f);
             paint.setColor(0xb0000000);
-            canvas.drawPath(before, paint);
-            canvas.drawPath(after, paint);
+            for (Path path : phases) canvas.drawPath(path, paint);
             paint.setStrokeWidth(stroke);
-            paint.setColor(drawing.style.before);
-            canvas.drawPath(before, paint);
-            paint.setColor(drawing.style.after);
-            canvas.drawPath(after, paint);
+            int[] colors = {drawing.style.before, drawing.style.after, drawing.style.follow};
+            for (int k = 0; k < phases.length; k++) {
+                paint.setColor(colors[k]);
+                canvas.drawPath(phases[k], paint);
+            }
             if (shaft != null && frame >= shaft.start) {
                 Point a = shaft.first, b = a.plus(shaft.second.minus(a).times(2.2f));
                 float shaftWidth = Math.max(2, Math.min(area.width(), area.height()) / 360f);

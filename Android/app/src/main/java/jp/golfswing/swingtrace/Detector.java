@@ -24,7 +24,9 @@ final class Detector implements AutoCloseable {
     record Hit(float x, float y, float w, float h, float score, int label) {
         Track.Point center() { return new Track.Point(x, y); }
     }
-    record Result(List<Hit> heads, Track.Point tip) {
+    /** {@code shafts}: boxes with a score from .30 on; a tip is always a corner of one of them. */
+    record Result(List<Hit> heads, Track.Point tip, List<Hit> shafts) {
+        Result(List<Hit> heads, Track.Point tip) { this(heads, tip, List.of()); }
         float confidence() { return heads.isEmpty() ? 0 : heads.get(0).score; }
     }
 
@@ -170,6 +172,7 @@ final class Detector implements AutoCloseable {
         if (mode < 640) return base;
         if (adaptive && mode == 640 && reliable(base, w, h)) return base;
         var heads = new ArrayList<>(base.heads);
+        var shafts = new ArrayList<>(base.shafts);
         Track.Point tip = base.tip;
         // Small heads in the upper swing arc can vanish at full-frame scale.
         boolean upper = tip != null && tip.y() < .55f
@@ -178,6 +181,7 @@ final class Detector implements AutoCloseable {
             if (mode > 640 && base.confidence() < .28f) {
                 Result secondary = infer(frame, mode, full);
                 heads.addAll(secondary.heads);
+                shafts.addAll(secondary.shafts);
                 if (secondary.tip != null) tip = secondary.tip;
             }
             // Keep the whole horizontal range: works with either swing direction.
@@ -187,7 +191,10 @@ final class Detector implements AutoCloseable {
                 // Avoid candidates touching the artificial crop boundary.
                 if (hit.y() + hit.h() / 2 < .64f) heads.add(hit);
             }
-            if (tip == null && zoom.tip != null && zoom.tip.y() < .60f) tip = zoom.tip;
+            if (tip == null && zoom.tip != null && zoom.tip.y() < .60f) {
+                tip = zoom.tip;
+                shafts.addAll(zoom.shafts);
+            }
         }
         if (tip != null && base.confidence() < .28f) {
             int cw = Math.max(1, Math.round(.52f * w)), ch = Math.max(1, Math.round(.52f * h));
@@ -203,7 +210,7 @@ final class Detector implements AutoCloseable {
             if (unique.stream().noneMatch(other -> iou(other, hit) > .5f || other.center().distance(hit.center()) < .012f)) unique.add(hit);
             if (unique.size() == 12) break;
         }
-        return new Result(unique, tip);
+        return new Result(unique, tip, List.copyOf(shafts));
     }
 
     private static boolean reliable(Result result, int width, int height) {
@@ -213,6 +220,42 @@ final class Detector implements AutoCloseable {
         Track.Point head = result.heads.get(0).center();
         return Math.hypot((head.x() - tip.x()) * width, (head.y() - tip.y()) * height)
                 <= .042 * Math.hypot(width, height);
+    }
+
+    /** Heads (centers in pixels) with the picture enlarged and turned around a point: {@link SwingZoom}. */
+    List<SwingPath.Hit> look(Bitmap frame, double x, double y, SwingZoom.View view) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        long started = System.nanoTime();
+        int side = 640, width = frame.getWidth(), height = frame.getHeight();
+        double scale = side / (view.part() * Math.min(width, height)), angle = Math.toRadians(view.angle());
+        double a = scale * Math.cos(angle), b = scale * Math.sin(angle);
+        var turn = new android.graphics.Matrix();
+        turn.setValues(new float[]{(float) a, (float) b, (float) (side / 2.0 - a * x - b * y),
+                (float) -b, (float) a, (float) (side / 2.0 + b * x - a * y), 0, 0, 1});
+        if (filter == null) filter = new Paint(Paint.FILTER_BITMAP_FLAG);
+        if (pixels.length < side * side) pixels = new int[side * side];
+        Bitmap prepared = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(prepared);
+            canvas.drawColor(Color.rgb(114, 114, 114));
+            canvas.drawBitmap(frame, turn, filter);
+            prepared.getPixels(pixels, 0, side, 0, 0, side, side);
+        } finally {
+            prepared.recycle();
+        }
+        long afterPrep = System.nanoTime();
+        prepNanos += afterPrep - started;
+        Result result = inferPixels(pixels, side, side, 1, 0, 0, 0, 0, side, side);
+        runNanos += System.nanoTime() - afterPrep;
+        inferences++;
+        var hits = new ArrayList<SwingPath.Hit>();
+        for (Hit hit : result.heads) {
+            double u = (hit.x * side - side / 2.0) / (scale * scale), v = (hit.y * side - side / 2.0) / (scale * scale);
+            double px = x + a * u - b * v, py = y + b * u + a * v;
+            if (hit.score < SwingZoom.MIN_SCORE || px < 0 || px >= width || py < 0 || py >= height) continue;
+            hits.add(new SwingPath.Hit(new SwingPath.Pt(SwingPath.round(px), SwingPath.round(py)), hit.score));
+        }
+        return hits;
     }
 
     private Result infer(Bitmap frame, int side, Rect source) throws Exception {
@@ -311,7 +354,7 @@ final class Detector implements AutoCloseable {
             if (candidate.label == 0 && candidate.score >= .30f) shafts.add(candidate);
             if (candidate.label == 2 && candidate.score >= .28f) hands.add(candidate);
         }
-        return new Result(heads, shaftTip(shafts, hands, width, height));
+        return new Result(heads, shaftTip(shafts, hands, width, height), shafts);
     }
 
     private static float iou(Hit a, Hit b) {

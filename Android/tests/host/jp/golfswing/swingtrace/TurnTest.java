@@ -31,12 +31,6 @@ final class TurnTest {
         check(Math.abs(found.split() - 15) <= 1, "tip behind the head: " + found);
 
         check(found.top() == 11, "highest point kept for the editor: " + found);
-        check(Track.turnaround(rows(tip), found.top(), found.impact(), 30) == found.split(),
-                "drawn rows give the same tip");
-        Track.Sample[] gap = rows(tip);
-        gap[13] = new Track.Sample(null, Track.Kind.MISSING, true);
-        int filled = Track.turnaround(gap, 11, found.impact(), 30);
-        check(Math.abs(filled - 15) <= 1, "tip found across a missing frame: " + filled);
 
         // As in 2434.png: the head pauses at the top for a few frames, with a
         // little noise toward the upper left, before it drops to the tip.
@@ -70,19 +64,16 @@ final class TurnTest {
     private static void verifyRecorded() {
         try {
             var lines = java.nio.file.Files.readAllLines(java.nio.file.Path.of("tests/host/data/2273.csv"));
-            Track.Sample[] raw = new Track.Sample[lines.size() - 2], drawn = new Track.Sample[raw.length];
+            Track.Sample[] raw = new Track.Sample[lines.size() - 2];
             for (int i = 0; i < raw.length; i++) {
                 String[] f = lines.get(i + 2).split(",", -1);
                 raw[i] = sample(f[1], f[2], f[3], f[4]);
-                drawn[i] = sample(f[5], "1", f[6], f[7]);
             }
             var found = Track.timing(raw, 30.075);
             check(found.top() == 81, "highest point: " + found);
             check(found.split() >= 125 && found.split() <= 129, "tip behind the head near frame 127: " + found);
-            int onDrawn = Track.turnaround(drawn, found.top(), found.impact(), 30.075);
-            check(onDrawn >= 125 && onDrawn <= 129, "tip on drawn rows: " + onDrawn);
             System.out.println("2273.mp4: top " + found.top() + ", color change " + found.split()
-                    + " (drawn " + onDrawn + "), impact " + found.impact());
+                    + ", impact " + found.impact());
         } catch (java.io.IOException failure) {
             throw new AssertionError(failure);
         }
