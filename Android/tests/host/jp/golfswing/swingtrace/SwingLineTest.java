@@ -87,6 +87,10 @@ class SwingLineTest {
             path = SwingPath.estimate(WebParityTest.detections(raised.subList(1, raised.size())), Map.of(), 30, 720, 1280);
             check(path[i].point() == null || path[i].point().y() < 600, "lower left " + i + " " + path[i]);
         }
+        // What the phone itself found there: .55 in frame 147, in the middle of the downswing.
+        path = int8("pipe_0414_phone");
+        for (int i = 146; i < 154; i++) check(path[i].point() == null || path[i].point().y() < 850 && path[i].point().x() > 80, "phone " + i + " " + path[i]);
+        check(SwingCurve.timing(path, 30, 1280, 720).impact() >= 151, "impact on the phone");
         // A weak head on the shoulder while the club rests at the top.
         path = int8("faceon_rh");
         check(path[174].source() == Source.SHAFT, "shoulder " + path[174]);

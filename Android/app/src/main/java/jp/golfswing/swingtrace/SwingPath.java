@@ -72,7 +72,7 @@ final class SwingPath {
     }
 
     private Spot[] run(List<Found> input, Map<Integer, Pt> corrections) {
-        List<Found> found = dropBackground(dropMarks(input, fps, diagonal), diagonal);
+        List<Found> found = dropBackground(dropMarks(dropJumps(input, fps, diagonal), fps, diagonal), diagonal);
         found = dropResting(found, fps, diagonal);
         found = dropMerged(fixSwappedTips(found, diagonal), diagonal);
         found = keepHeadAtShaft(found, fps, diagonal);
@@ -537,6 +537,36 @@ final class SwingPath {
     private static boolean headNear(Pt point, Box box, double limit) {
         for (int k = 0; k < 4; k++) if (point.distance(box.corner(k)) <= limit) return true;
         return false;
+    }
+
+    /**
+     * A head that no club can reach from where it was just seen, whatever its score: in 2562.mp4 the
+     * phone gave .55 to something at the lower left (147), half the picture away from the club one
+     * frame before. The fastest heads measured move .19 of the diagonal per frame at 30 fps.
+     */
+    static List<Found> dropJumps(List<Found> found, double fps, double diagonal) {
+        double fastest = .3 * diagonal * Math.min(1, 30 / fps);
+        var result = new ArrayList<>(found);
+        for (int step = 1; step >= -1; step -= 2) {
+            // The last two heads that belong together; a single one could itself be the wrong one.
+            int last = -1, earlier = -1;
+            for (int n = 0; n < found.size(); n++) {
+                int i = step > 0 ? n : found.size() - 1 - n;
+                Found d = result.get(i);
+                if (!d.strong()) continue;
+                boolean established = last >= 0 && earlier >= 0 && Math.abs(i - last) <= 2 && Math.abs(last - earlier) <= 2
+                        && result.get(last).head.distance(result.get(earlier).head) <= .5 * fastest * Math.abs(last - earlier);
+                if (established && d.head.distance(result.get(last).head) > fastest * Math.abs(i - last)) {
+                    Pt wrong = d.head;
+                    var kept = d.heads.stream().filter(hit -> hit.point.distance(wrong) > .008 * diagonal).toList();
+                    result.set(i, new Found(null, 0, d.tip, kept, d.shafts));
+                    continue;
+                }
+                earlier = last;
+                last = i;
+            }
+        }
+        return result;
     }
 
     /**
