@@ -176,11 +176,18 @@ final class SwingCurve {
 
     /** Last frame before the player hides the club after impact, or -1. */
     private static int occlusionEnd(Spot[] path, int impact, int split, double fps, double lowest) {
+        int end = occlusionEnd(path, impact, split, fps, lowest, true);
+        // At impact often a single head is seen, and the phone gave it .45 where the computer gave .50.
+        // Without it neither the blurred heads nor the hidden part were looked for (2565.mp4: 215).
+        return end >= 0 ? end : occlusionEnd(path, impact, split, fps, lowest, false);
+    }
+
+    private static int occlusionEnd(Spot[] path, int impact, int split, double fps, double lowest, boolean sure) {
         int gap = Math.max(3, SwingPath.round(fps * .10));
         int earliest = Math.max(split + 1, impact - SwingPath.round(fps * .08)), latest = impact + SwingPath.round(fps * .65);
         int left = -1;
         for (int right = 0; right <= path.length; right++) {
-            if (right < path.length && !visible(path, right)) continue;
+            if (right < path.length && !(sure ? visible(path, right) : path[right].direct())) continue;
             if (left >= 0 && left + 1 >= earliest && left + 1 <= latest && right - left - 1 >= gap
                     && path[left].point().y() >= lowest) return left;
             left = right;

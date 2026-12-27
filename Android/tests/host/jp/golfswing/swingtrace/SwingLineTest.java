@@ -91,6 +91,9 @@ class SwingLineTest {
         path = int8("pipe_0414_phone");
         for (int i = 146; i < 154; i++) check(path[i].point() == null || path[i].point().y() < 850 && path[i].point().x() > 80, "phone " + i + " " + path[i]);
         check(SwingCurve.timing(path, 30, 1280, 720).impact() >= 151, "impact on the phone");
+        // The only head at impact has .45 on the phone; the club is hidden after it all the same.
+        var hidden = SwingCurve.timing(int8("miyu_aid_phone"), 30, 960, 720);
+        check(hidden.occluded() && hidden.end() == 215, "2565.mp4 " + hidden);
         // A weak head on the shoulder while the club rests at the top.
         path = int8("faceon_rh");
         check(path[174].source() == Source.SHAFT, "shoulder " + path[174]);
