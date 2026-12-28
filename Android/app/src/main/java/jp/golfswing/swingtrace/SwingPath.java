@@ -148,6 +148,7 @@ final class SwingPath {
         }
         moveTipsToHead(path, found, fromTip);
         followShaftBoxes(path, found);
+        dropLoneTips(path, fromTip);
 
         int span = Math.max(1, round(fps * .14)), left = -1;
         for (int right = 0; right < count; right++) {
@@ -198,6 +199,29 @@ final class SwingPath {
             for (int i = first; i <= last; i++) {
                 double ratio = (i - first + 1) / (double) (last - first + 2);
                 shift(path, i, before == null ? after : after == null ? before : blend(before, after, ratio));
+            }
+        }
+    }
+
+    /**
+     * One or two shaft tips alone at the end of a long gap, with the head itself seen right beside them:
+     * the tip is the hosel, and the line over the whole gap went to it and bent there (phone data of
+     * 1.0.50, 720x960: tip at 120, nothing at 111-119, head at 123). The head joins the gap better.
+     * Only while the club rises: on the way down the tip tells where the club goes (Golf_FaceOn_RH: 193).
+     */
+    private void dropLoneTips(Spot[] path, TreeSet<Integer> fromTip) {
+        int longGap = Math.max(3, round(.15 * fps)), beside = Math.max(2, round(.1 * fps));
+        for (int[] run : runs(fromTip, 1)) {
+            int first = run[0], last = run[run.length - 1];
+            if (last - first + 1 >= 3) continue;
+            int before = first - 1, after = last + 1;
+            while (before >= 0 && path[before].source == Source.MISSING) before--;
+            while (after < path.length && path[after].source == Source.MISSING) after++;
+            if (before < 0 || after == path.length || !path[before].direct() || !path[after].direct()) continue;
+            if (path[after].point.y >= path[before].point.y) continue;
+            int left = first - before - 1, right = after - last - 1;
+            if (left > longGap && right >= 1 && right < beside || right > longGap && left >= 1 && left < beside) {
+                for (int i : run) path[i] = MISSING;
             }
         }
     }
