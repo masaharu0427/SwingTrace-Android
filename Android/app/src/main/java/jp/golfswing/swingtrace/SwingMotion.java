@@ -446,9 +446,51 @@ final class SwingMotion {
         if (right < 0 || right - left < 5 || right - left > SwingPath.round(info.fps)) return null;
         var wanted = new TreeSet<Integer>();
         for (int i = left + 1; i < right; i++) wanted.add(i);
+        var candidates = candidates(video, wanted, info, found.size());
+        var points = follow(path, candidates, left, right, info, false);
+        if (points.isEmpty()) return null;
+        var result = new ArrayList<>(found);
+        points.forEach((i, point) -> result.set(i, withHead(result.get(i), point, CONFIDENCE, true)));
+        return result;
+    }
+
+    // ---- From the ball to the top ----
+
+    /**
+     * The same on the way up, which the Web version does not have: 2578.mp4 shows the blurred head at
+     * 77-91 where the detector found only the hosel or nothing, and the line ran 100 px behind it.
+     */
+    static List<Found> findBackswingHeads(Frames video, Info info, List<Found> found) throws Exception {
+        Spot[] path = path(found, info);
+        int top = SwingCurve.timing(path, info.fps, info.height, info.width).top();
+        if (top < 0) return found;
+        var result = new ArrayList<>(found);
+        int left = -1;
+        for (int right = 0; right <= top; right++) {
+            if (path[right].source() != Source.HEAD) continue;
+            int from = left;
+            left = right;
+            if (from < 0 || right - from < 5 || right - from > SwingPath.round(info.fps)) continue;
+            Pt a = path[from].point(), b = path[right].point();
+            if (a.y() - b.y() < .1 * info.height) continue;
+            var wanted = new TreeSet<Integer>();
+            for (int i = from + 1; i < right; i++) wanted.add(i);
+            var points = follow(path, candidates(video, wanted, info, found.size()), from, right, info, true);
+            boolean agrees = true;
+            for (var entry : points.entrySet()) {
+                Spot spot = path[entry.getKey()];
+                agrees &= spot.source() != Source.SHAFT || spot.point().distance(entry.getValue()) <= .08 * info.diagonal();
+            }
+            if (agrees) points.forEach((i, point) -> result.set(i, withHead(found.get(i), point, CONFIDENCE, true)));
+        }
+        return result;
+    }
+
+    private static TreeMap<Integer, List<double[]>> candidates(Frames video, TreeSet<Integer> wanted, Info info, int count)
+            throws Exception {
         var candidates = new TreeMap<Integer, List<double[]>>();
         var change = new Change(info);
-        around(video, wanted, Math.max(1, SwingPath.round(info.fps / 15)), found.size(), (index, before, frame, after) -> {
+        around(video, wanted, Math.max(1, SwingPath.round(info.fps / 15)), count, (index, before, frame, after) -> {
             var centers = new ArrayList<double[]>();
             for (int threshold : new int[]{THRESHOLD, FAINT}) {
                 change.set(before, frame, after, threshold);
@@ -456,11 +498,7 @@ final class SwingMotion {
             }
             candidates.put(index, centers);
         });
-        var points = follow(path, candidates, left, right, info);
-        if (points.isEmpty()) return null;
-        var result = new ArrayList<>(found);
-        points.forEach((i, point) -> result.set(i, withHead(result.get(i), point, CONFIDENCE, true)));
-        return result;
+        return candidates;
     }
 
     private static List<double[]> centers(Change change) {
@@ -487,7 +525,8 @@ final class SwingMotion {
     private record State(Link link, int to, double cost, State before) {}
 
     /** The smoothest way through the streaks from the ball to where the club comes out. */
-    static TreeMap<Integer, Pt> follow(Spot[] path, TreeMap<Integer, List<double[]>> candidates, int left, int right, Info info) {
+    static TreeMap<Integer, Pt> follow(Spot[] path, TreeMap<Integer, List<double[]>> candidates, int left, int right, Info info,
+                                         boolean weakEnds) {
         double diagonal = info.diagonal(), rate = info.fps / 30;
         double[] start = point(path[left].point()), goal = point(path[right].point());
         double[] way = minus(goal, start);
@@ -533,6 +572,8 @@ final class SwingMotion {
         var result = new TreeMap<Integer, Pt>();
         if (chain.size() - 1 < LEAST) return result;
         for (int k = 1; k < chain.size(); k++) {
+            // A weak head at the end may itself be beside the way: .39 on the hosel (2578.mp4: 92).
+            if (weakEnds && (k == 1 && path[left].suspect() || k == chain.size() - 1 && path[right].suspect())) continue;
             if (turn(chain.get(k - 1).link.speed, chain.get(k).link.speed) > .012 * diagonal / rate) return new TreeMap<>();
         }
         for (int k = 1; k < chain.size(); k++) {

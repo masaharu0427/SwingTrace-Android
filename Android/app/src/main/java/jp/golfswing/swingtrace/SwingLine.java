@@ -69,7 +69,7 @@ final class SwingLine {
         int end = path.length - 1;
         while (end > 0 && !path[end].seen()) end--;
         if (edits.end >= 0) end = Math.min(path.length - 1, edits.end);
-        Spot[] rendered = SwingCurve.render(path, fps, width, height, end, timing.occluded() ? timing.end() : -1);
+        Spot[] rendered = SwingCurve.render(SwingPath.outside(path, found, fps, width, height), fps, width, height, end, timing.occluded() ? timing.end() : -1);
         int split = edits.split >= 0 ? edits.split : timing.split();
         if (split > end) split = -1;
         int impact = edits.impact >= 0 ? edits.impact : SwingCurve.lowestFrame(rendered, timing.impact(), split, fps);

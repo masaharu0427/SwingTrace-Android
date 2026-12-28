@@ -183,6 +183,56 @@ final class SwingPath {
         return false;
     }
 
+    /**
+     * While the head is out of the picture, the shaft still leads to it: the line leaves the picture along
+     * the shaft and comes back with the head. Joined inside, it cut the corner (2578.mp4: 93-105).
+     * For drawing only; the landmarks keep to what was seen.
+     */
+    static Spot[] outside(Spot[] path, List<Found> found, double fps, int width, int height) {
+        double diagonal = Math.hypot(width, height), margin = .02 * diagonal;
+        Spot[] result = path.clone();
+        int left = -1;
+        for (int right = 0; right < path.length; right++) {
+            if (path[right].source == Source.EXCLUDED) { left = -1; continue; }
+            if (!path[right].seen()) continue;
+            int from = left;
+            left = right;
+            if (from < 0 || right - from - 1 < Math.max(3, round(.15 * fps)) || right - from > round(fps)) continue;
+            Pt a = path[from].point, b = path[right].point;
+            if (nearest(a, width, height) > .1 * diagonal || nearest(b, width, height) > .1 * diagonal) continue;
+            // The same club end of the box all the way, and the grip moving on step by step.
+            int which = -1, last = from;
+            Pt grip = null;
+            for (Box box : found.get(from).shafts) for (int k = 0; k < 4; k++) {
+                if (box.corner(k).distance(a) <= .04 * diagonal && box.length() > .12 * diagonal) { which = k; grip = box.corner(3 - k); }
+            }
+            if (which < 0) continue;
+            var points = new java.util.TreeMap<Integer, Pt>();
+            for (int i = from + 1; i < right; i++) {
+                Box best = null;
+                for (Box box : found.get(i).shafts) {
+                    if (box.length() <= .12 * diagonal || nearest(box.corner(which), width, height) > .012 * diagonal) continue;
+                    if (box.corner(3 - which).distance(grip) > .05 * diagonal * (i - last)) continue;
+                    if (best == null || box.corner(3 - which).distance(grip) < best.corner(3 - which).distance(grip)) best = box;
+                }
+                if (best == null) continue;
+                Pt edge = best.corner(which);
+                grip = best.corner(3 - which);
+                last = i;
+                double ratio = margin / best.length();
+                points.put(i, new Pt(round(edge.x + (edge.x - grip.x) * ratio), round(edge.y + (edge.y - grip.y) * ratio)));
+            }
+            if (points.size() < 3 || 2 * points.size() < right - from - 1) continue;
+            points.forEach((i, p) -> result[i] = new Spot(p, Source.INTERPOLATED, true));
+        }
+        return result;
+    }
+
+    /** Distance to the nearest border of the picture. */
+    private static double nearest(Pt p, int width, int height) {
+        return Math.max(0, Math.min(Math.min(p.x, p.y), Math.min(width - p.x, height - p.y)));
+    }
+
     private static boolean anchor(Spot spot) { return spot.point != null || spot.source == Source.EXCLUDED; }
 
     // ---- The shaft tip is the hosel: runs of tips are shifted onto the head center. ----

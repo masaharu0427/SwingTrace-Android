@@ -62,7 +62,8 @@ final class HeadSupplement {
             if (window <= Runtime.getRuntime().maxMemory() / 2) {
                 progress.accept("ぶれたヘッドの位置を映像の動きから探しています…");
                 SwingMotion.Frames frames = (wanted, sink) -> read(clip, wanted, sink);
-                var more = SwingMotion.findFollowHeads(frames, info, SwingMotion.fillBlurredHeads(frames, info, found));
+                var more = SwingMotion.findBackswingHeads(frames, info,
+                        SwingMotion.findFollowHeads(frames, info, SwingMotion.fillBlurredHeads(frames, info, found)));
                 moving = changed(found, more);
                 results = apply(results, found, more, MOTION_LABEL, width, height);
             } else {
