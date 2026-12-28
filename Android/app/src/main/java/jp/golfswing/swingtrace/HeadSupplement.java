@@ -135,7 +135,7 @@ final class HeadSupplement {
 
     private static int changed(List<Found> before, List<Found> after) {
         int count = 0;
-        for (int i = 0; i < before.size(); i++) if (!before.get(i).equals(after.get(i))) count++;
+        for (int i = 0; i < before.size(); i++) if (!java.util.Objects.equals(before.get(i).head(), after.get(i).head())) count++;
         return count;
     }
 
@@ -145,6 +145,10 @@ final class HeadSupplement {
         for (int i = 0; i < before.size(); i++) {
             Found found = after.get(i);
             if (before.get(i).equals(found)) continue;
+            if (found.shafts().isEmpty() && !before.get(i).shafts().isEmpty()) { // Only the hosel was seen.
+                updated.set(i, new Detector.Result(results.get(i).heads(), null, List.of()));
+                continue;
+            }
             var heads = new ArrayList<Detector.Hit>();
             heads.add(new Detector.Hit(found.head().x() / (float) width, found.head().y() / (float) height,
                     .02f, .02f, (float) found.confidence(), label));
