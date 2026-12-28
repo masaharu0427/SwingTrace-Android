@@ -148,6 +148,7 @@ final class SwingPath {
         }
         moveTipsToHead(path, found, fromTip);
         followShaftBoxes(path, found);
+        dropLoneTips(path, fromTip);
 
         int span = Math.max(1, round(fps * .14)), left = -1;
         for (int right = 0; right < count; right++) {
@@ -182,6 +183,56 @@ final class SwingPath {
         return false;
     }
 
+    /**
+     * While the head is out of the picture, the shaft still leads to it: the line leaves the picture along
+     * the shaft and comes back with the head. Joined inside, it cut the corner (2578.mp4: 93-105).
+     * For drawing only; the landmarks keep to what was seen.
+     */
+    static Spot[] outside(Spot[] path, List<Found> found, double fps, int width, int height) {
+        double diagonal = Math.hypot(width, height), margin = .02 * diagonal;
+        Spot[] result = path.clone();
+        int left = -1;
+        for (int right = 0; right < path.length; right++) {
+            if (path[right].source == Source.EXCLUDED) { left = -1; continue; }
+            if (!path[right].seen()) continue;
+            int from = left;
+            left = right;
+            if (from < 0 || right - from - 1 < Math.max(3, round(.15 * fps)) || right - from > round(fps)) continue;
+            Pt a = path[from].point, b = path[right].point;
+            if (nearest(a, width, height) > .1 * diagonal || nearest(b, width, height) > .1 * diagonal) continue;
+            // The same club end of the box all the way, and the grip moving on step by step.
+            int which = -1, last = from;
+            Pt grip = null;
+            for (Box box : found.get(from).shafts) for (int k = 0; k < 4; k++) {
+                if (box.corner(k).distance(a) <= .04 * diagonal && box.length() > .12 * diagonal) { which = k; grip = box.corner(3 - k); }
+            }
+            if (which < 0) continue;
+            var points = new java.util.TreeMap<Integer, Pt>();
+            for (int i = from + 1; i < right; i++) {
+                Box best = null;
+                for (Box box : found.get(i).shafts) {
+                    if (box.length() <= .12 * diagonal || nearest(box.corner(which), width, height) > .012 * diagonal) continue;
+                    if (box.corner(3 - which).distance(grip) > .05 * diagonal * (i - last)) continue;
+                    if (best == null || box.corner(3 - which).distance(grip) < best.corner(3 - which).distance(grip)) best = box;
+                }
+                if (best == null) continue;
+                Pt edge = best.corner(which);
+                grip = best.corner(3 - which);
+                last = i;
+                double ratio = margin / best.length();
+                points.put(i, new Pt(round(edge.x + (edge.x - grip.x) * ratio), round(edge.y + (edge.y - grip.y) * ratio)));
+            }
+            if (points.size() < 3 || 2 * points.size() < right - from - 1) continue;
+            points.forEach((i, p) -> result[i] = new Spot(p, Source.INTERPOLATED, true));
+        }
+        return result;
+    }
+
+    /** Distance to the nearest border of the picture. */
+    private static double nearest(Pt p, int width, int height) {
+        return Math.max(0, Math.min(Math.min(p.x, p.y), Math.min(width - p.x, height - p.y)));
+    }
+
     private static boolean anchor(Spot spot) { return spot.point != null || spot.source == Source.EXCLUDED; }
 
     // ---- The shaft tip is the hosel: runs of tips are shifted onto the head center. ----
@@ -198,6 +249,29 @@ final class SwingPath {
             for (int i = first; i <= last; i++) {
                 double ratio = (i - first + 1) / (double) (last - first + 2);
                 shift(path, i, before == null ? after : after == null ? before : blend(before, after, ratio));
+            }
+        }
+    }
+
+    /**
+     * One or two shaft tips alone at the end of a long gap, with the head itself seen right beside them:
+     * the tip is the hosel, and the line over the whole gap went to it and bent there (phone data of
+     * 1.0.50, 720x960: tip at 120, nothing at 111-119, head at 123). The head joins the gap better.
+     * Only while the club rises: on the way down the tip tells where the club goes (Golf_FaceOn_RH: 193).
+     */
+    private void dropLoneTips(Spot[] path, TreeSet<Integer> fromTip) {
+        int longGap = Math.max(3, round(.15 * fps)), beside = Math.max(2, round(.1 * fps));
+        for (int[] run : runs(fromTip, 1)) {
+            int first = run[0], last = run[run.length - 1];
+            if (last - first + 1 >= 3) continue;
+            int before = first - 1, after = last + 1;
+            while (before >= 0 && path[before].source == Source.MISSING) before--;
+            while (after < path.length && path[after].source == Source.MISSING) after++;
+            if (before < 0 || after == path.length || !path[before].direct() || !path[after].direct()) continue;
+            if (path[after].point.y >= path[before].point.y) continue;
+            int left = first - before - 1, right = after - last - 1;
+            if (left > longGap && right >= 1 && right < beside || right > longGap && left >= 1 && left < beside) {
+                for (int i : run) path[i] = MISSING;
             }
         }
     }

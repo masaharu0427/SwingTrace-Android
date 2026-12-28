@@ -12,5 +12,8 @@ java -cp "$out" jp.golfswing.swingtrace.SwingWindowTest
 java -cp "$out" jp.golfswing.swingtrace.TurnTest
 java -cp "$out" jp.golfswing.swingtrace.AndroidDataTest
 java -cp "$out" jp.golfswing.swingtrace.ShaftOffsetTest
+java -cp "$out" jp.golfswing.swingtrace.LoneTipTest
+java -cp "$out" jp.golfswing.swingtrace.BackswingTest
+java -cp "$out" jp.golfswing.swingtrace.DashTest
 java -cp "$out" jp.golfswing.swingtrace.WebParityTest
 java -cp "$out" jp.golfswing.swingtrace.SwingLineTest

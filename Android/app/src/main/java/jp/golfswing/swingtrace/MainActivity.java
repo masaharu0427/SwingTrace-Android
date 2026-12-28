@@ -86,6 +86,7 @@ public final class MainActivity extends Activity {
     // Timing details shown after analysis. They are written by the worker thread only.
     private volatile boolean secondPass;
     private long readNanos;
+    private int repeatedFrames;
     // Hybrid mode: AI calls at segment ends versus AI calls that fill in a failed segment.
     private int segments, failedSegments, anchorCalls, anchorInferences, middleCalls, middleInferences, denseSegments;
     private String clipName = "";
@@ -630,6 +631,7 @@ public final class MainActivity extends Activity {
         runJob(known == null ? "スイングの位置を探しています…" : "SwingTraceモデルを読み込んでいます…", () -> {
             Detector.resetStats();
             HeadSupplement.resetStats();
+            repeatedFrames = 0;
             readNanos = 0;
             secondPass = false;
             segments = failedSegments = anchorCalls = anchorInferences = middleCalls = middleInferences = denseSegments = 0;
@@ -686,6 +688,7 @@ public final class MainActivity extends Activity {
                     Detector.backend + (Detector.useInt8 ? " / AIモデル 軽量INT8" : " / AIモデル 標準"), secondPass ? " / 標準追跡へ切替あり" : "");
             operation += String.format(Locale.JAPAN, "\nヘッドの補完 %.1f秒: トップ付近を拡大 %dコマ（AI %d回） / 動きから %dコマ",
                     HeadSupplement.nanos / 1e9, HeadSupplement.turned, HeadSupplement.looks, HeadSupplement.moving) + HeadSupplement.skipped;
+            if (repeatedFrames > 0) operation += "\n同じ絵のコマ: " + repeatedFrames + "コマの推論を省略";
             if (segments > 0) operation += String.format(Locale.JAPAN,
                     "\n時短の内訳: 区間 %d / 区間末のAI %d回（推論 %d回） / 速い区間を全コマAI %d / 中間コマをAIで補った区間 %d（AI %d回・推論 %d回）",
                     segments, anchorCalls, anchorInferences, denseSegments, failedSegments, middleCalls, middleInferences);
@@ -843,14 +846,21 @@ public final class MainActivity extends Activity {
                         Detector.Result[] tracked;
                         if (FrameTracking.needsDetector(results.get(left), end, images.length - 1, input.width, input.height)) {
                             // Fast or unseen head (mostly the downswing): patch tracking drifts on the
-                            // blurred head there, so every frame gets the detector.
+                            // blurred head there, so every frame gets the detector. One quick look each:
+                            // up to three more took half of all the time, and HeadSupplement now finds
+                            // what they found (eight videos: 2.33 and 2.41 px from the Web version).
                             tracked = new Detector.Result[images.length];
                             tracked[0] = results.get(left);
                             tracked[images.length - 1] = end;
                             for (int k = 1; k < images.length - 1; k++) {
                                 VideoOutput.checkCancelled();
                                 int before = Detector.inferences;
-                                tracked[k] = FrameTracking.anchor(detector, images[k], false);
+                                if (gray[k].same(gray[k - 1])) {
+                                    tracked[k] = tracked[k - 1];
+                                    repeatedFrames++;
+                                    continue;
+                                }
+                                tracked[k] = FrameTracking.anchor(detector, images[k], true);
                                 middleCalls++;
                                 middleInferences += Detector.inferences - before;
                             }

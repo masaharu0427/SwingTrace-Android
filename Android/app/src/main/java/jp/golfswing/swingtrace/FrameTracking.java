@@ -12,7 +12,7 @@ final class FrameTracking {
     private static final Detector.Result MISSING = new Detector.Result(List.of(), null);
     static final int TRACKED_LABEL = 3;
 
-    static final String CACHE_KEY = "scan-v7-hybrid-shafts";
+    static final String CACHE_KEY = "scan-v8-hybrid-light";
 
     // Why frame-to-frame tracking succeeds or fails. Counted per analysis on the worker thread.
     static int fillCalls, fillOk, failAnchor, failDistance, failFollow, failMismatch;
@@ -44,6 +44,19 @@ final class FrameTracking {
             } finally {
                 if (scaled != frame) scaled.recycle();
             }
+        }
+
+        /** The same picture again, as in videos whose frame rate was raised by repeating frames. */
+        boolean same(Gray other) {
+            if (other.pixels.length != pixels.length) return false;
+            int looked = 0, different = 0;
+            for (int i = 0; i < pixels.length; i += 7) {
+                int change = Math.abs((pixels[i] & 255) - (other.pixels[i] & 255));
+                if (change > 20) return false;
+                if (change > 3) different++;
+                looked++;
+            }
+            return different * 200 <= looked;
         }
 
         int at(int x, int y) { return pixels[y * width + x] & 255; }
