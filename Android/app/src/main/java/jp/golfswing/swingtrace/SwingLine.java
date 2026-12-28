@@ -69,7 +69,7 @@ final class SwingLine {
         int end = path.length - 1;
         while (end > 0 && !path[end].seen()) end--;
         if (edits.end >= 0) end = Math.min(path.length - 1, edits.end);
-        Spot[] rendered = SwingCurve.render(path, fps, width, height, end, timing.occluded() ? timing.end() : -1);
+        Spot[] rendered = SwingCurve.render(SwingPath.outside(path, found, fps, width, height), fps, width, height, end, timing.occluded() ? timing.end() : -1);
         int split = edits.split >= 0 ? edits.split : timing.split();
         if (split > end) split = -1;
         int impact = edits.impact >= 0 ? edits.impact : SwingCurve.lowestFrame(rendered, timing.impact(), split, fps);
@@ -81,7 +81,7 @@ final class SwingLine {
         // With the head found from its movement for long after impact, the club goes out of sight too
         // high to end the downswing there (miyu.mp4: 220-224), but it is hidden all the same.
         int downswingEnd = timing.occluded() ? timing.end() : timing.impact();
-        var hidden = downswingEnd < 0 ? null : SwingCurve.hidden(path, downswingEnd, fps, height);
+        var hidden = downswingEnd < 0 ? null : SwingCurve.hidden(path, downswingEnd, fps, width, height);
         // Dashes are for the follow-through: at the ball the head is only blurred (2554.mp4).
         if (hidden != null && impact >= hidden.first()) {
             hidden = impact < hidden.last() ? new SwingCurve.Range(impact + 1, hidden.last()) : null;

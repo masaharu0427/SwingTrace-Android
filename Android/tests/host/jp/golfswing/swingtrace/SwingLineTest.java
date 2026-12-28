@@ -194,7 +194,7 @@ class SwingLineTest {
         for (int i = 53; i < 60; i++) candidates.put(i, List.of(new double[]{180 - 40 * (i - 50), 500}, new double[]{180 - 15 * (i - 52), 530 - 6 * (i - 52)}));
         path[52] = new Spot(new Pt(180, 530), Source.HEAD, false);
         path[60] = new Spot(new Pt(60, 482), Source.HEAD, false);
-        var way = SwingMotion.follow(path, candidates, 52, 60, info);
+        var way = SwingMotion.follow(path, candidates, 52, 60, info, false);
         check(way.size() == 7 && way.get(56).equals(new Pt(120, 506)), "follow-through " + way);
     }
 

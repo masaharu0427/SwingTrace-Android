@@ -35,7 +35,7 @@ class LoneTipTest {
         System.out.println("lone shaft tip after a gap in the backswing: OK");
     }
 
-    private static List<Detector.Hit> hits(String text, boolean box) {
+    static List<Detector.Hit> hits(String text, boolean box) {
         var result = new ArrayList<Detector.Hit>();
         for (String hit : text.split(" ")) if (!hit.isEmpty()) {
             String[] v = hit.split(":");

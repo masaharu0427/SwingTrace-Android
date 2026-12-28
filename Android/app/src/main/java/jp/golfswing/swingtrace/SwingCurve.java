@@ -212,13 +212,16 @@ final class SwingCurve {
     }
 
     /** Frames after impact in which the player hides the club, or null. */
-    static Range hidden(Spot[] path, int downswingEnd, double fps, int height) {
+    static Range hidden(Spot[] path, int downswingEnd, double fps, int width, int height) {
         Range longest = null;
         for (int i = downswingEnd + 1; i < path.length && i <= downswingEnd + SwingPath.round(.6 * fps); i++) {
             if (!unseen(path[i])) continue;
             int last = i;
             while (last + 1 < path.length && unseen(path[last + 1])) last++;
-            if (last + 1 < path.length && last - i + 1 >= 3 && !atTop(path[i - 1], height) && !atTop(path[last + 1], height)
+            // A fast club comes out after two frames, but it went a long way in them (2582.mp4: 97-98).
+            boolean fast = last - i + 1 == 2 && last + 1 < path.length && path[i - 1].seen()
+                    && path[i - 1].point().distance(path[last + 1].point()) >= .15 * Math.hypot(width, height);
+            if (last + 1 < path.length && (last - i + 1 >= 3 || fast) && !atTop(path[i - 1], height) && !atTop(path[last + 1], height)
                     && (longest == null || last - i > longest.last - longest.first)) longest = new Range(i, last);
             i = last;
         }

@@ -446,9 +446,99 @@ final class SwingMotion {
         if (right < 0 || right - left < 5 || right - left > SwingPath.round(info.fps)) return null;
         var wanted = new TreeSet<Integer>();
         for (int i = left + 1; i < right; i++) wanted.add(i);
+        var candidates = candidates(video, wanted, info, found.size());
+        var points = follow(path, candidates, left, right, info, false);
+        if (points.isEmpty()) return null;
+        var result = new ArrayList<>(found);
+        points.forEach((i, point) -> result.set(i, withHead(result.get(i), point, CONFIDENCE, true)));
+        return result;
+    }
+
+    // ---- From the ball to the top ----
+
+    /**
+     * The same on the way up, which the Web version does not have: 2578.mp4 shows the blurred head at
+     * 77-91 where the detector found only the hosel or nothing, and the line ran 100 px behind it.
+     */
+    static List<Found> findBackswingHeads(Frames video, Info info, List<Found> found) throws Exception {
+        Spot[] path = path(found, info);
+        int top = SwingCurve.timing(path, info.fps, info.height, info.width).top();
+        if (top < 0) return found;
+        var result = new ArrayList<>(found);
+        int left = -1;
+        for (int right = 0; right <= top; right++) {
+            if (path[right].source() != Source.HEAD) continue;
+            int from = left;
+            left = right;
+            if (from < 0 || right - from < 5 || right - from > SwingPath.round(info.fps)) continue;
+            Pt a = path[from].point(), b = path[right].point();
+            if (a.y() - b.y() < .1 * info.height) continue;
+            var wanted = new TreeSet<Integer>();
+            for (int i = from + 1; i < right; i++) wanted.add(i);
+            blurred(path, found, candidates(video, wanted, info, found.size()), from, right, info).forEach(result::set);
+        }
+        return result;
+    }
+
+    /** The frames between two heads that change: with the blurred head, or without the hosel. */
+    static TreeMap<Integer, Found> blurred(Spot[] path, List<Found> found, TreeMap<Integer, List<double[]>> candidates,
+                                           int from, int right, Info info) {
+        var result = new TreeMap<Integer, Found>();
+        Pt a = path[from].point(), b = path[right].point();
+        var points = follow(path, candidates, from, right, info, true);
+        if (points.isEmpty()) return result;
+        fillBetween(points, candidates, path, from, right, info.diagonal());
+        boolean agrees = true;
+        for (var entry : points.entrySet()) {
+            Spot spot = path[entry.getKey()];
+            agrees &= spot.source() != Source.SHAFT || spot.point().distance(entry.getValue()) <= .08 * info.diagonal();
+        }
+        if (!agrees) return result;
+        points.forEach((i, point) -> result.put(i, withHead(found.get(i), point, CONFIDENCE, true)));
+        // Next to these heads a shaft tip is the hosel, and the line went down to it (2488.mp4: 108-109).
+        points.put(from, a);
+        points.put(right, b);
+        for (int i = from + 1; i < right; i++) {
+            if (points.containsKey(i) || path[i].source() != Source.SHAFT) continue;
+            var before = points.lowerEntry(i);
+            var after = points.higherEntry(i);
+            if (after.getKey() - before.getKey() <= Math.max(3, SwingPath.round(.1 * info.fps))
+                    && path[i].point().distance(between(before, after, i)) > .01 * info.diagonal()) {
+                result.put(i, found.get(i).withShafts(null, List.of()));
+            }
+        }
+        return result;
+    }
+
+    private static Pt between(Map.Entry<Integer, Pt> before, Map.Entry<Integer, Pt> after, int i) {
+        double ratio = (i - before.getKey()) / (double) (after.getKey() - before.getKey());
+        Pt a = before.getValue(), b = after.getValue();
+        return new Pt(SwingPath.round(a.x() + (b.x() - a.x()) * ratio), SwingPath.round(a.y() + (b.y() - a.y()) * ratio));
+    }
+
+    /** What moves right where the head must be between the ones that were found. */
+    private static void fillBetween(TreeMap<Integer, Pt> points, TreeMap<Integer, List<double[]>> candidates,
+                                    Spot[] path, int left, int right, double diagonal) {
+        var known = new TreeMap<>(points);
+        known.put(left, path[left].point());
+        known.put(right, path[right].point());
+        candidates.forEach((i, centers) -> {
+            if (known.containsKey(i) || known.higherKey(i) - known.lowerKey(i) > 4) return;
+            double[] expected = point(between(known.lowerEntry(i), known.higherEntry(i), i));
+            double error = .015 * diagonal;
+            for (double[] center : centers) {
+                if (length(minus(center, expected)) > error) continue;
+                error = length(minus(center, expected));
+                points.put(i, new Pt(SwingPath.round(center[0]), SwingPath.round(center[1])));
+            }
+        });
+    }
+
+    private static TreeMap<Integer, List<double[]>> candidates(Frames video, TreeSet<Integer> wanted, Info info, int count)
+            throws Exception {
         var candidates = new TreeMap<Integer, List<double[]>>();
         var change = new Change(info);
-        around(video, wanted, Math.max(1, SwingPath.round(info.fps / 15)), found.size(), (index, before, frame, after) -> {
+        around(video, wanted, Math.max(1, SwingPath.round(info.fps / 15)), count, (index, before, frame, after) -> {
             var centers = new ArrayList<double[]>();
             for (int threshold : new int[]{THRESHOLD, FAINT}) {
                 change.set(before, frame, after, threshold);
@@ -456,11 +546,7 @@ final class SwingMotion {
             }
             candidates.put(index, centers);
         });
-        var points = follow(path, candidates, left, right, info);
-        if (points.isEmpty()) return null;
-        var result = new ArrayList<>(found);
-        points.forEach((i, point) -> result.set(i, withHead(result.get(i), point, CONFIDENCE, true)));
-        return result;
+        return candidates;
     }
 
     private static List<double[]> centers(Change change) {
@@ -482,12 +568,19 @@ final class SwingMotion {
         return result;
     }
 
+    /** Distance from the straight line between the two others. */
+    private static double beside(double[] a, double[] p, double[] b) {
+        double[] way = minus(b, a), to = minus(p, a);
+        return Math.abs(way[0] * to[1] - way[1] * to[0]) / Math.max(length(way), 1e-6);
+    }
+
     private record Link(int from, double[] speed, double skipped) {}
     /** Cheapest way that ends with this link; {@code before} is the link before it, or null. */
     private record State(Link link, int to, double cost, State before) {}
 
     /** The smoothest way through the streaks from the ball to where the club comes out. */
-    static TreeMap<Integer, Pt> follow(Spot[] path, TreeMap<Integer, List<double[]>> candidates, int left, int right, Info info) {
+    static TreeMap<Integer, Pt> follow(Spot[] path, TreeMap<Integer, List<double[]>> candidates, int left, int right, Info info,
+                                         boolean weakEnds) {
         double diagonal = info.diagonal(), rate = info.fps / 30;
         double[] start = point(path[left].point()), goal = point(path[right].point());
         double[] way = minus(goal, start);
@@ -533,12 +626,15 @@ final class SwingMotion {
         var result = new TreeMap<Integer, Pt>();
         if (chain.size() - 1 < LEAST) return result;
         for (int k = 1; k < chain.size(); k++) {
+            // A weak head at the end may itself be beside the way: .39 on the hosel (2578.mp4: 92).
+            if (weakEnds && (k == 1 && path[left].suspect() || k == chain.size() - 1 && path[right].suspect())) continue;
             if (turn(chain.get(k - 1).link.speed, chain.get(k).link.speed) > .012 * diagonal / rate) return new TreeMap<>();
         }
         for (int k = 1; k < chain.size(); k++) {
             At before = nodes.get(chain.get(k - 1).link.from), at = nodes.get(chain.get(k).link.from), after = nodes.get(chain.get(k).to);
             // A single position in the middle of the hidden part is a fold or a hand after all.
-            if (Math.min(at.frame - before.frame, after.frame - at.frame) >= Math.max(3, SwingPath.round(3 * rate))) continue;
+            if (Math.min(at.frame - before.frame, after.frame - at.frame) >= Math.max(3, SwingPath.round(3 * rate))
+                    && !(weakEnds && beside(before.point, at.point, after.point) <= .015 * diagonal)) continue;
             result.put(at.frame, new Pt(SwingPath.round(at.point[0]), SwingPath.round(at.point[1])));
         }
         return result;
