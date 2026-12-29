@@ -72,6 +72,7 @@ final class SwingPath {
     }
 
     private Spot[] run(List<Found> input, Map<Integer, Pt> corrections) {
+        input = dropAwayFromClub(input);
         List<Found> found = dropBackground(dropMarks(dropJumps(input, fps, diagonal), fps, diagonal), diagonal);
         found = dropResting(found, fps, diagonal);
         found = dropMerged(fixSwappedTips(found, diagonal), diagonal);
@@ -194,38 +195,122 @@ final class SwingPath {
         int left = -1;
         for (int right = 0; right < path.length; right++) {
             if (path[right].source == Source.EXCLUDED) { left = -1; continue; }
-            if (!path[right].seen()) continue;
+            // A tip at the border is where the shaft leaves the picture, not the head.
+            if (!path[right].seen() || !path[right].direct() && atBorder(path[right].point, width, height, diagonal)) continue;
+            if (path[right].source == Source.INTERPOLATED) continue;
             int from = left;
             left = right;
             if (from < 0 || right - from - 1 < Math.max(3, round(.15 * fps)) || right - from > round(fps)) continue;
             Pt a = path[from].point, b = path[right].point;
             if (nearest(a, width, height) > .1 * diagonal || nearest(b, width, height) > .1 * diagonal) continue;
-            // The same club end of the box all the way, and the grip moving on step by step.
-            int which = -1, last = from;
-            Pt grip = null;
-            for (Box box : found.get(from).shafts) for (int k = 0; k < 4; k++) {
-                if (box.corner(k).distance(a) <= .04 * diagonal && box.length() > .12 * diagonal) { which = k; grip = box.corner(3 - k); }
-            }
-            if (which < 0) continue;
-            var points = new java.util.TreeMap<Integer, Pt>();
-            for (int i = from + 1; i < right; i++) {
-                Box best = null;
-                for (Box box : found.get(i).shafts) {
-                    if (box.length() <= .12 * diagonal || nearest(box.corner(which), width, height) > .012 * diagonal) continue;
-                    if (box.corner(3 - which).distance(grip) > .05 * diagonal * (i - last)) continue;
-                    if (best == null || box.corner(3 - which).distance(grip) < best.corner(3 - which).distance(grip)) best = box;
+            var points = alongShaft(found, from, right, a, .04 * diagonal, width, height);
+            var back = alongShaft(found, right, from, b, .08 * diagonal, width, height);
+            if (!points.isEmpty() && !back.isEmpty() && points.firstEntry().getValue().which != back.firstEntry().getValue().which) {
+                // Over the head the shaft turns from one side to the other: there its box is the narrowest.
+                int turn = -1, narrow = Integer.MAX_VALUE;
+                for (var end : List.of(points, back)) for (var entry : end.entrySet()) {
+                    if (entry.getValue().wide < narrow) { narrow = entry.getValue().wide; turn = entry.getKey(); }
                 }
-                if (best == null) continue;
-                Pt edge = best.corner(which);
-                grip = best.corner(3 - which);
-                last = i;
-                double ratio = margin / best.length();
-                points.put(i, new Pt(round(edge.x + (edge.x - grip.x) * ratio), round(edge.y + (edge.y - grip.y) * ratio)));
+                points.tailMap(turn, false).clear();
+                points.putAll(back.tailMap(turn, false));
             }
             if (points.size() < 3 || 2 * points.size() < right - from - 1) continue;
-            points.forEach((i, p) -> result[i] = new Spot(p, Source.INTERPOLATED, true));
+            for (int i = from + 1; i < right; i++) result[i] = MISSING;
+            points.forEach((i, p) -> result[i] = new Spot(p.point, Source.INTERPOLATED, true));
         }
         return result;
+    }
+
+    /** Where a shaft leaves the picture, by which corner of its box, and how wide the box is. */
+    private record Exit(Pt point, int which, int wide) {}
+
+    /** From a head at the border on: the same club end of the box, and the grip moving on step by step. */
+    private static java.util.TreeMap<Integer, Exit> alongShaft(List<Found> found, int from, int to, Pt head, double beside,
+                                                               int width, int height) {
+        double diagonal = Math.hypot(width, height), margin = .02 * diagonal;
+        var points = new java.util.TreeMap<Integer, Exit>();
+        int which = -1, last = from, step = to > from ? 1 : -1;
+        Pt grip = null;
+        for (Box box : found.get(from).shafts) for (int k = 0; k < 4; k++) {
+            if (box.corner(k).distance(head) <= beside && box.length() > .12 * diagonal) {
+                which = k;
+                grip = box.corner(3 - k);
+                beside = box.corner(k).distance(head);
+            }
+        }
+        for (int i = from + step; which >= 0 && i != to; i += step) {
+            Box best = null;
+            for (Box box : found.get(i).shafts) {
+                if (box.length() <= .05 * diagonal || nearest(box.corner(which), width, height) > .012 * diagonal) continue;
+                if (box.corner(3 - which).distance(grip) > .05 * diagonal * Math.abs(i - last)) continue;
+                if (best == null || box.corner(3 - which).distance(grip) < best.corner(3 - which).distance(grip)) best = box;
+            }
+            if (best == null) continue;
+            Pt edge = best.corner(which);
+            grip = best.corner(3 - which);
+            last = i;
+            double ratio = margin / best.length();
+            points.put(i, new Exit(new Pt(round(edge.x + (edge.x - grip.x) * ratio), round(edge.y + (edge.y - grip.y) * ratio)),
+                    which, best.x2 - best.x1));
+        }
+        return points;
+    }
+
+    /**
+     * A flying divot looks like a head, .88 sure (2587.mp4: 145-151). Once the head went out of the picture
+     * with the shaft still in it, nothing far from that shaft is the head until it comes back.
+     */
+    private List<Found> dropAwayFromClub(List<Found> found) {
+        var result = new ArrayList<>(found);
+        Pt grip = null, tip = null;
+        int last = -1;
+        for (int i = 0; i < found.size(); i++) {
+            Found d = found.get(i);
+            Box club = null;
+            Pt end = null, out = null;
+            if (grip != null) {
+                for (Box box : d.shafts) for (int k = 0; k < 4; k++) {
+                    Pt corner = box.corner(k);
+                    if (box.length() <= .05 * diagonal || nearest(box.corner(3 - k), width, height) > .012 * diagonal
+                            || corner.distance(grip) > .05 * diagonal * (i - last)
+                            || box.corner(3 - k).distance(tip) > .1 * diagonal * (i - last)) continue;
+                    if (end == null || corner.distance(grip) < end.distance(grip)) { club = box; end = corner; out = box.corner(3 - k); }
+                }
+            }
+            if (club != null) {
+                grip = end;
+                tip = out;
+                last = i;
+                if (d.head != null && !onClub(d, club, d.head)) {
+                    var heads = new ArrayList<Hit>();
+                    for (Hit hit : d.heads) if (onClub(d, club, hit.point)) heads.add(hit);
+                    result.set(i, new Found(null, 0, d.tip, heads, d.shafts));
+                }
+                continue;
+            }
+            if (i - last > 2) grip = null;
+            if (d.head == null || d.confidence < .5 || nearest(d.head, width, height) > .1 * diagonal) continue;
+            double nearest = .04 * diagonal;
+            for (Box box : d.shafts) for (int k = 0; k < 4; k++) {
+                if (box.length() > .12 * diagonal && box.corner(k).distance(d.head) <= nearest) {
+                    nearest = box.corner(k).distance(d.head);
+                    grip = box.corner(3 - k);
+                    tip = box.corner(k);
+                    last = i;
+                }
+            }
+        }
+        return result;
+    }
+
+    private boolean onClub(Found d, Box club, Pt head) {
+        if (beside(club, head) <= .12 * diagonal) return true;
+        for (Box box : d.shafts) for (int k = 0; k < 4; k++) if (box.corner(k).distance(head) <= .04 * diagonal) return true;
+        return false;
+    }
+
+    private static double beside(Box box, Pt p) {
+        return Math.hypot(Math.max(0, Math.max(box.x1 - p.x, p.x - box.x2)), Math.max(0, Math.max(box.y1 - p.y, p.y - box.y2)));
     }
 
     /** Distance to the nearest border of the picture. */
