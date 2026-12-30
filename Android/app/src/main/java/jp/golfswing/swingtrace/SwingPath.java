@@ -150,6 +150,7 @@ final class SwingPath {
         moveTipsToHead(path, found, fromTip);
         followShaftBoxes(path, found);
         dropLoneTips(path, fromTip);
+        dropJumpsAside(path);
 
         int span = Math.max(1, round(fps * .14)), left = -1;
         for (int right = 0; right < count; right++) {
@@ -357,6 +358,21 @@ final class SwingPath {
             int left = first - before - 1, right = after - last - 1;
             if (left > longGap && right >= 1 && right < beside || right > longGap && left >= 1 && left < beside) {
                 for (int i : run) path[i] = MISSING;
+            }
+        }
+    }
+
+    /**
+     * One weak position far beside the way between its neighbors: the corner of the mat, .15 sure, or the
+     * grip end of the shaft (2597.mp4: 111, 259). The strong heads were checked the same way before.
+     */
+    private void dropJumpsAside(Spot[] path) {
+        Spot[] all = path.clone();
+        for (int i = 1; i < path.length - 1; i++) {
+            Pt before = all[i - 1].point, after = all[i + 1].point;
+            if (!all[i].seen() || !all[i].suspect || all[i].source == Source.MANUAL || before == null || after == null) continue;
+            if (all[i].point.distance(mix(before, after, .5)) > Math.max(.045 * diagonal, 1.15 * before.distance(after))) {
+                path[i] = MISSING;
             }
         }
     }
