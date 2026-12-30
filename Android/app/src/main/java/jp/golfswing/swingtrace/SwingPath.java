@@ -72,7 +72,7 @@ final class SwingPath {
     }
 
     private Spot[] run(List<Found> input, Map<Integer, Pt> corrections) {
-        input = dropAwayFromClub(input);
+        input = dropScenery(dropAwayFromClub(input));
         List<Found> found = dropBackground(dropMarks(dropJumps(input, fps, diagonal), fps, diagonal), diagonal);
         found = dropResting(found, fps, diagonal);
         found = dropMerged(fixSwappedTips(found, diagonal), diagonal);
@@ -150,6 +150,7 @@ final class SwingPath {
         moveTipsToHead(path, found, fromTip);
         followShaftBoxes(path, found);
         dropLoneTips(path, fromTip);
+        dropJumpsAside(path);
 
         int span = Math.max(1, round(fps * .14)), left = -1;
         for (int right = 0; right < count; right++) {
@@ -357,6 +358,21 @@ final class SwingPath {
             int left = first - before - 1, right = after - last - 1;
             if (left > longGap && right >= 1 && right < beside || right > longGap && left >= 1 && left < beside) {
                 for (int i : run) path[i] = MISSING;
+            }
+        }
+    }
+
+    /**
+     * One weak position far beside the way between its neighbors: the corner of the mat, .15 sure, or the
+     * grip end of the shaft (2597.mp4: 111, 259). The strong heads were checked the same way before.
+     */
+    private void dropJumpsAside(Spot[] path) {
+        Spot[] all = path.clone();
+        for (int i = 1; i < path.length - 1; i++) {
+            Pt before = all[i - 1].point, after = all[i + 1].point;
+            if (!all[i].seen() || !all[i].suspect || all[i].source == Source.MANUAL || before == null || after == null) continue;
+            if (all[i].point.distance(mix(before, after, .5)) > Math.max(.045 * diagonal, 1.15 * before.distance(after))) {
+                path[i] = MISSING;
             }
         }
     }
@@ -783,6 +799,35 @@ final class SwingPath {
             Hit first = kept.isEmpty() ? null : kept.get(0);
             result.add(!own ? new Found(d.head, d.confidence, d.tip, kept, d.shafts)
                     : new Found(first == null ? null : first.point, first == null ? 0 : first.score, d.tip, kept, d.shafts));
+        }
+        return result;
+    }
+
+    /**
+     * A head where frames just before or after saw the same thing while they saw the head better elsewhere:
+     * a white ring behind the player, .50 sure at 35 and weakly there at 32-33 too (2601.mp4).
+     */
+    private List<Found> dropScenery(List<Found> found) {
+        var result = new ArrayList<>(found);
+        int reach = Math.max(4, round(.3 * fps));
+        for (int i = 0; i < found.size(); i++) {
+            Found d = found.get(i);
+            if (d.head == null) continue;
+            var scenery = new ArrayList<Hit>();
+            for (Hit hit : d.heads) {
+                int seen = 0;
+                for (int j = Math.max(0, i - reach); j <= Math.min(found.size() - 1, i + reach); j++) {
+                    Found other = found.get(j);
+                    if (j == i || other.head == null || other.confidence < .6 || other.confidence <= hit.score
+                            || other.head.distance(hit.point) < .06 * diagonal) continue;
+                    if (other.heads.stream().anyMatch(h -> h.point.distance(hit.point) <= .012 * diagonal)) seen++;
+                }
+                if (seen >= 2 && d.shafts.stream().noneMatch(box -> headNear(hit.point, box, .03 * diagonal))) scenery.add(hit);
+            }
+            if (scenery.stream().noneMatch(hit -> hit.point.equals(d.head))) continue;
+            var heads = d.heads.stream().filter(hit -> !scenery.contains(hit)).toList();
+            result.set(i, heads.isEmpty() ? new Found(null, 0, d.tip, heads, d.shafts)
+                    : new Found(heads.get(0).point, heads.get(0).score, d.tip, heads, d.shafts));
         }
         return result;
     }
